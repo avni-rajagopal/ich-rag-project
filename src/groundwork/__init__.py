@@ -1,0 +1,1 @@
+"""groundwork: a grounded document agent with cited, verifiable answers."""

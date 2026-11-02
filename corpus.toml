@@ -1,0 +1,40 @@
+# Corpus manifest: the single source of truth for what gets ingested.
+# One table per document; the table name is the doc_id used in every citation
+# (lowercase slug, unique - TOML rejects a repeated table name).
+# PDFs live in corpus_dir (data/raw/ by default, gitignored); PDFs not listed here are ignored.
+#
+#   file        filename inside corpus_dir (required)
+#   title       human-readable title shown with citations (required)
+#   source_url  where the PDF was downloaded from (optional, recommended)
+#
+# Example (replace with real entries as you download each PDF):
+#
+# [ich-q1a-r2]
+# file = "Q1A_R2_Guideline.pdf"
+# title = "ICH Q1A(R2): Stability Testing of New Drug Substances and Products"
+# source_url = "https://database.ich.org/..."
+
+[ich-q1a-r2]
+file = "Q1A_R2.pdf"
+title = "ICH Q1A(R2): Stability Testing of New Drug Substances and Products"
+source_url = "https://database.ich.org/sites/default/files/Q1A%28R2%29%20Guideline.pdf"
+
+[ich-q6a]
+file = "Q6A.pdf"
+title = "ICH Q6A: Specifications: Test Procedures and Acceptance Criteria for New Drug Substances and New Drug Products: Chemical Substances"
+source_url = "https://database.ich.org/sites/default/files/Q6A%20Guideline.pdf"
+
+[ich-q8-r2]
+file = "Q8_R2.pdf"
+title = "ICH Q8(R2): Pharmaceutical Development"
+source_url = "https://database.ich.org/sites/default/files/Q8%28R2%29%20Guideline.pdf"
+
+[ich-q9-r1]
+file = "Q9_R1.pdf"
+title = "ICH Q9(R1): Quality Risk Management"
+source_url = "https://database.ich.org/sites/default/files/ICH_Q9%28R1%29_Guideline_Step4_2023_0126_0.pdf"
+
+[ich-q10]
+file = "Q10.pdf"
+title = "ICH Q10: Pharmaceutical Quality System"
+source_url = "https://database.ich.org/sites/default/files/Q10%20Guideline.pdf"

@@ -1,0 +1,397 @@
+"""PDF ingestion: PDF -> normalized pages -> chunks -> SQLite.
+
+Part 1: extract each page's text and normalize it. The normalized page text is the coordinate
+space for every chunk and citation offset, so it is computed exactly once here and never
+modified afterwards.
+Part 2: split each page into overlapping chunks by choosing offsets into that text; chunk text
+is always a slice of the page text, so the offset invariant holds by construction.
+Part 3: write the result to SQLite (documents / pages / chunks + FTS5) and expose
+``python -m groundwork.ingest``. Every run is a full rebuild.
+"""
+
+import hashlib
+import logging
+import re
+import sqlite3
+import tomllib
+import unicodedata
+from pathlib import Path
+
+import pymupdf
+
+from groundwork.config import Settings
+from groundwork.models import Chunk, Document, ManifestEntry, Page
+
+log = logging.getLogger(__name__)
+
+# clearing PRESERVE_LIGATURES expands ligatures
+_TEXT_FLAGS = pymupdf.TEXTFLAGS_BLOCKS & ~pymupdf.TEXT_PRESERVE_LIGATURES
+
+# keeps pdf order in order written - if paragraphs scrambled in sanity output, may need to revisit
+_SORT_BLOCKS = False
+
+PARAGRAPH_SEP = "\n\n"
+
+_CONTROL_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+_WHITESPACE = re.compile(r"\s+")
+
+# "sentence end" = . ! or ? followed by whitespace - matches abbreviations like e.g., may need to revisit
+_SENTENCE_END = re.compile(r"[.!?](?=\s)")
+# where a new sentence or paragraph begins (match end = its first character); same abbreviation caveat
+_SENTENCE_START = re.compile(r"(?:[.!?]\s+|\n\n)(?=\S)")
+
+
+def load_manifest(path: Path) -> list[ManifestEntry]:
+    """Load ``corpus.toml``: one table per document, keyed by doc_id.
+
+    The manifest is the single source of truth for what gets ingested. TOML itself rejects a
+    repeated table name, so doc_ids are guaranteed unique.
+    """
+    # every pdf must be listed in corpus.toml - unlisted pdfs are not ingested
+    # thus no fallback doc_id/title
+    with path.open("rb") as f:
+        return [ManifestEntry(doc_id=doc_id, **fields) for doc_id, fields in tomllib.load(f).items()]
+
+
+def normalize_block(raw: str) -> str:
+    """Normalize one text block (roughly a paragraph) into a single clean line.
+
+    NFKC folds compatibility characters (non-breaking spaces, full-width forms); all internal
+    whitespace, including the PDF's hard line breaks, collapses to single spaces.
+    """
+    # nfkc - concerns: folds "²" -> "2", "½" -> "1⁄2" - may need to revisit after sanity outputs
+    text = unicodedata.normalize("NFKC", raw)
+    text = text.replace("\u00ad", "")  # soft hyphens are invisible in the PDF but break words
+    # a hyphen at a line end is kept and the line break dropped ("long-\nterm" -> "long-term").
+    # in the ICH corpus every line-end hyphen is a real compound (long-term, re-test, risk-based);
+    # a rare true word split ("accel-\nerated") keeps a stray hyphen - accepted tradeoff
+    text = text.replace("-\n", "-")
+    text = _CONTROL_CHARS.sub("", text)
+    return _WHITESPACE.sub(" ", text).strip()
+
+
+def extract_page_text(page: pymupdf.Page) -> str:
+    """Return the normalized text of one page: non-empty text blocks joined by ``PARAGRAPH_SEP``."""
+    blocks = page.get_text("blocks", flags=_TEXT_FLAGS, sort=_SORT_BLOCKS)
+    # Block tuples are (x0, y0, x1, y1, text, block_no, block_type); type 1 is an image.
+    paragraphs = (normalize_block(b[4]) for b in blocks if b[6] == 0)
+    # repeated headers/footers (guideline title, page numbers) are kept as ordinary paragraphs - may need to revisit
+    return PARAGRAPH_SEP.join(p for p in paragraphs if p)
+
+
+def extract_pages(
+    entry: ManifestEntry, corpus_dir: Path, min_page_chars: int
+) -> tuple[Document, list[Page]]:
+    """Parse one manifest entry's PDF into its ``Document`` record and the pages worth indexing.
+
+    Pages with fewer than ``min_page_chars`` characters of extracted text (blank pages,
+    scanned images without OCR, a lone page number) are skipped and logged.
+    Raises ``FileNotFoundError`` if the PDF is missing, ``ValueError`` if it is encrypted;
+    PyMuPDF raises on corrupt files.
+    """
+    doc_id = entry.doc_id
+    pdf_path = corpus_dir / entry.file
+    sha256 = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+
+    with pymupdf.open(pdf_path) as pdf:
+        if pdf.needs_pass:
+            raise ValueError(f"{pdf_path.name} is encrypted; cannot extract text")
+
+        pages: list[Page] = []
+        for index, pdf_page in enumerate(pdf):
+            page_number = index + 1  # PyMuPDF is 0-based; our contract is 1-based
+            text = extract_page_text(pdf_page)
+            if len(text) < min_page_chars:
+                log.warning(
+                    "%s p%d: skipped, only %d chars extracted (scanned or blank?)",
+                    doc_id, page_number, len(text),
+                )
+                continue
+            pages.append(Page(doc_id=doc_id, page=page_number, text=text))
+
+        document = Document(
+            doc_id=doc_id,
+            title=entry.title,
+            source_path=pdf_path,
+            source_url=entry.source_url,
+            num_pages=pdf.page_count,
+            sha256=sha256,
+        )
+
+    if not pages:
+        log.warning("%s: no pages had extractable text; nothing will be indexed", doc_id)
+    log.info("%s: kept %d/%d pages", doc_id, len(pages), document.num_pages)
+    return document, pages
+
+
+def _find_cut(text: str, start: int, chunk_size: int) -> int:
+    """Pick where the chunk starting at ``start`` should end (exclusive offset).
+
+    Preference: paragraph break > sentence end > word boundary > hard cut at ``chunk_size``.
+    """
+    hard_end = min(start + chunk_size, len(text))
+    if hard_end == len(text):
+        return hard_end
+    # only accept breaks in later half, so no tiny chunks
+    # may revisit - lower for tighter bounds, increase for longer chunks
+    earliest = start + chunk_size // 2
+
+    paragraph = text.rfind(PARAGRAPH_SEP, earliest, hard_end)
+    if paragraph != -1:
+        return paragraph
+    sentence_ends = [m.end() for m in _SENTENCE_END.finditer(text, earliest, hard_end)]
+    if sentence_ends:
+        return sentence_ends[-1]
+    space = text.rfind(" ", earliest, hard_end)
+    if space != -1:
+        return space
+    return hard_end  # one unbroken run of characters (e.g. a long URL or table row)
+
+
+def _word_start(text: str, pos: int, left: int, right: int) -> int:
+    """Move ``pos`` to a word boundary in ``[left, right)``, preferring the start of this word."""
+    if pos <= left or pos >= right or text[pos].isspace() or text[pos - 1].isspace():
+        return pos
+    prev_space = text.rfind(" ", left, pos)
+    if prev_space != -1 and prev_space + 1 > left:
+        return prev_space + 1
+    next_space = text.find(" ", pos, right)
+    if next_space != -1:
+        return next_space + 1
+    return pos
+
+
+def _overlap_start(text: str, pos: int, left: int, right: int, max_back: int) -> int:
+    """Where the next chunk starts, given the overlap point ``pos`` in ``[left, right)``.
+
+    So chunks don't open mid-sentence, prefers in order:
+      1. the start of the sentence containing ``pos``, if it is at most ``max_back`` chars
+         earlier (grows the overlap; long ICH sentences often span the whole overlap window);
+      2. the first sentence start after ``pos`` (shrinks the overlap);
+      3. a word boundary near ``pos``.
+    """
+    back = None
+    for m in _SENTENCE_START.finditer(text, max(left, pos - max_back), pos + 1):
+        back = m.end()  # keep the last (closest) sentence start at or before pos
+    if back is not None:
+        return back
+    match = _SENTENCE_START.search(text, pos, right)
+    if match:
+        return match.end()
+    return _word_start(text, pos, left, right)
+
+
+def chunk_page(page: Page, chunk_size: int, chunk_overlap: int) -> list[Chunk]:
+    """Split one page into overlapping chunks of at most ``chunk_size`` characters.
+
+    Each chunk is ``page.text[char_start:char_end]`` with surrounding whitespace excluded from
+    the span, so the offset invariant holds by construction. Consecutive chunks overlap by
+    about ``chunk_overlap`` characters (at most twice that), moved to a sentence start where
+    one is near, else to a word boundary, so no chunk starts mid-word.
+    """
+    if chunk_overlap >= chunk_size:
+        raise ValueError(
+            f"chunk_overlap ({chunk_overlap}) must be smaller than chunk_size ({chunk_size})"
+        )
+
+    text = page.text
+    chunks: list[Chunk] = []
+    start = 0
+    while start < len(text):
+        while start < len(text) and text[start].isspace():
+            start += 1
+        if start >= len(text):
+            break
+
+        cut = _find_cut(text, start, chunk_size)
+        end = cut
+        while end > start and text[end - 1].isspace():
+            end -= 1
+        chunks.append(
+            Chunk(
+                doc_id=page.doc_id,
+                page=page.page,
+                chunk_index=len(chunks),
+                char_start=start,
+                char_end=end,
+                text=text[start:end],
+            )
+        )
+        if cut >= len(text):
+            break
+
+        # overlap at every cut, including clean breaks -> some dupe text, may need to revisit
+        next_start = end - chunk_overlap
+        if next_start <= start:
+            next_start = cut  # overlap would not move forward: continue without overlap
+        else:
+            next_start = _overlap_start(text, next_start, start + 1, end, max_back=chunk_overlap)
+        start = next_start
+    return chunks
+
+
+def chunk_pages(pages: list[Page], chunk_size: int, chunk_overlap: int) -> list[Chunk]:
+    """Chunk every page. Chunk indexes restart at 0 on each page (see ``Chunk.chunk_id``)."""
+    chunks: list[Chunk] = []
+    for page in pages:
+        chunks.extend(chunk_page(page, chunk_size, chunk_overlap))
+    return chunks
+
+
+# ---------------------------------------------------------------------------
+# Part 3: SQLite + CLI
+# ---------------------------------------------------------------------------
+
+# FTS5 is standalone, we fill it (chunk_id UNINDEXED + text) - does not refer back to chunks table.
+# Retrieval is ``SELECT chunk_id FROM chunks_fts MATCH ?``, then a lookup in ``chunks`` (duplicates text).
+# Note: FTS5 MATCH is AND for multiple terms - will only retrieve chunks with all words
+# in the phrase, but retrieve.py should OR terms or query terms separately to avoid this.
+#
+# May need to change tokenizer from SQLite default, which does not stem
+
+_SCHEMA = """
+CREATE TABLE documents (
+    doc_id      TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    source_path TEXT NOT NULL,
+    source_url  TEXT,
+    num_pages   INTEGER NOT NULL,
+    sha256      TEXT NOT NULL
+);
+
+CREATE TABLE pages (
+    doc_id TEXT NOT NULL,
+    page   INTEGER NOT NULL,
+    text   TEXT NOT NULL,
+    PRIMARY KEY (doc_id, page),
+    FOREIGN KEY (doc_id) REFERENCES documents(doc_id)
+);
+
+CREATE TABLE chunks (
+    chunk_id    TEXT PRIMARY KEY,
+    doc_id      TEXT NOT NULL,
+    page        INTEGER NOT NULL,
+    chunk_index INTEGER NOT NULL,
+    char_start  INTEGER NOT NULL,
+    char_end    INTEGER NOT NULL,
+    text        TEXT NOT NULL,
+    FOREIGN KEY (doc_id, page) REFERENCES pages(doc_id, page)
+);
+
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+    chunk_id UNINDEXED,
+    text
+);
+"""
+
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """Open ``db_path``, creating parent directories. Enables foreign keys for this connection."""
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(db_path)
+    conn.execute("PRAGMA foreign_keys = ON")
+    return conn
+
+
+def init_schema(conn: sqlite3.Connection) -> None:
+    """Create the schema in a fresh, empty database. Fails clearly if FTS5 is missing.
+
+    Not safe to call on an existing index (CREATE TABLE will fail); ``ingest`` always builds
+    into a new temp file instead, so there is never an old index to clear here.
+    """
+    try:
+        conn.executescript(_SCHEMA)
+    except sqlite3.OperationalError as exc:
+        if "fts5" in str(exc).lower():
+            raise RuntimeError(
+                "this Python's sqlite3 was built without FTS5; groundwork needs it for BM25 search"
+            ) from exc
+        raise
+
+
+def write_document(
+    conn: sqlite3.Connection,
+    document: Document,
+    pages: list[Page],
+    chunks: list[Chunk],
+) -> None:
+    """Insert one document and its pages/chunks into an already-initialized database."""
+    conn.execute(
+        """
+        INSERT INTO documents (doc_id, title, source_path, source_url, num_pages, sha256)
+        VALUES (:doc_id, :title, :source_path, :source_url, :num_pages, :sha256)
+        """,
+        {**document.model_dump(), "source_path": str(document.source_path)},
+    )
+    conn.executemany(
+        "INSERT INTO pages (doc_id, page, text) VALUES (:doc_id, :page, :text)",
+        [p.model_dump() for p in pages],
+    )
+    conn.executemany(
+        """
+        INSERT INTO chunks
+            (chunk_id, doc_id, page, chunk_index, char_start, char_end, text)
+        VALUES
+            (:chunk_id, :doc_id, :page, :chunk_index, :char_start, :char_end, :text)
+        """,
+        [c.model_dump() for c in chunks],
+    )
+    conn.executemany(
+        "INSERT INTO chunks_fts (chunk_id, text) VALUES (:chunk_id, :text)",
+        [{"chunk_id": c.chunk_id, "text": c.text} for c in chunks],
+    )
+
+
+def ingest(settings: Settings) -> tuple[int, int, int]:
+    """Rebuild the SQLite index from the manifest. Returns (documents, pages, chunks) written.
+
+    Writes to a sibling ``*.tmp`` file and replaces ``db_path`` only on success, so a failed
+    run leaves any previous index untouched. ``sqlite3.executescript`` commits as it goes,
+    which is why we cannot rebuild in place safely.
+    """
+    # no manifest throws error; all docs must be in manifest
+    entries = load_manifest(settings.manifest_path)
+    if not entries:
+        raise ValueError(f"{settings.manifest_path} lists no documents")
+
+    # builds in db.tmp file, then os.replace with .db if everything works
+    # this is to avoid destroying a working index w corrupted data
+    tmp_path = settings.db_path.with_name(settings.db_path.name + ".tmp")
+    tmp_path.unlink(missing_ok=True)
+    conn = connect(tmp_path)
+    try:
+        init_schema(conn)
+        n_pages = 0
+        n_chunks = 0
+        for entry in entries:
+            # bad PDF aborts run, so no partial index
+            # can wrap with try/except if dumps get bigger
+            document, pages = extract_pages(entry, settings.corpus_dir, settings.min_page_chars)
+            chunks = chunk_pages(pages, settings.chunk_size, settings.chunk_overlap)
+            write_document(conn, document, pages, chunks)
+            n_pages += len(pages)
+            n_chunks += len(chunks)
+            log.info("%s: wrote %d chunks", document.doc_id, len(chunks))
+        conn.commit()
+    except Exception:
+        conn.close()
+        tmp_path.unlink(missing_ok=True)
+        raise
+    conn.close()
+    tmp_path.replace(settings.db_path)
+
+    log.info(
+        "ingest complete: %d documents, %d pages, %d chunks -> %s",
+        len(entries), n_pages, n_chunks, settings.db_path,
+    )
+    return len(entries), n_pages, n_chunks
+
+
+def main() -> None:
+    """CLI entry: ``python -m groundwork.ingest``. All settings come from ``Settings`` / env."""
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    ingest(Settings())
+
+
+if __name__ == "__main__":
+    main()

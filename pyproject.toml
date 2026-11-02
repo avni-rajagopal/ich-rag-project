@@ -1,0 +1,23 @@
+[project]
+name = "groundwork"
+version = "0.1.0"
+description = "Grounded document agent: cited, verifiable answers over a PDF corpus, with abstention."
+readme = "README.md"
+authors = [
+    { name = "avni-rajagopal", email = "avni.rajagopal@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "pydantic>=2.14.2",
+    "pydantic-settings>=2.16.2",
+    "pymupdf>=2.0",
+]
+
+[build-system]
+requires = ["uv_build>=0.13.6,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

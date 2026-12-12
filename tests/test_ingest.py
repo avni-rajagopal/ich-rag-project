@@ -1,14 +1,17 @@
 """Ingestion tests, grounded in the real ICH corpus (see conftest.py).
 
 Layout:
-    1. normalize_block      - pure string cases (always run), inputs taken from ICH text
+    1. normalize_block      - pure string cases (always run), inputs taken from ICH text; also
+                              Symbol-font decoding and footnote-marker detection
     2. manifest             - corpus.toml loading and rejection of bad entries
-    3. page extraction      - known facts about the ICH PDFs (blank pages, image-only pages)
+    3. page extraction      - known facts about the ICH PDFs (blank pages, image-only pages,
+                              running headers)
     4. chunking             - offset invariant, size, overlap, coverage over every real page
     5. SQLite index         - schema, FTS5, idempotent rebuild, failed run keeps the old index
 """
 
 import hashlib
+import logging
 import re
 import shutil
 import sqlite3
@@ -24,16 +27,30 @@ from groundwork.config import Settings
 from groundwork.ingest import (
     PARAGRAPH_SEP,
     chunk_page,
+    extract_page_paragraphs,
     extract_pages,
+    find_repeated_paragraphs,
     ingest,
+    is_footnote_marker,
     load_manifest,
     normalize_block,
 )
 from groundwork.models import ManifestEntry, Page, make_chunk_id
+from groundwork.symbol_font import decode_symbol_font, is_symbol_font
 
 from .conftest import CORPUS_DIR, MANIFEST
 
 EXPECTED_DOC_IDS = ["ich-q1a-r2", "ich-q6a", "ich-q8-r2", "ich-q9-r1", "ich-q10"]
+
+# the running header printed at the top of each document's pages (from the sanity check)
+RUNNING_HEADERS = {
+    "ich-q1a-r2": "Stability Testing of New Drug Substances and Products",
+    "ich-q6a": "Specifications: New Chemical Drug Substances and Products",
+    "ich-q8-r2": "Pharmaceutical Development",
+    "ich-q9-r1": "ICH Q9(R1) Guideline",
+    "ich-q10": "Pharmaceutical Quality System",
+}
+HEADER = RUNNING_HEADERS["ich-q1a-r2"]
 
 
 def _entry(doc_id: str) -> ManifestEntry:
@@ -79,6 +96,55 @@ def test_normalize_block(raw: str, expected: str) -> None:
 def test_normalize_block_leaves_table_notation_intact() -> None:
     row = "Accelerated 40°C ± 2°C/75% RH ± 5% RH 6 months"
     assert normalize_block(row) == row
+
+
+# Symbol-font private-use codepoints decode to Unicode (Q1A p9 writes ± as U+F0B1)
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("25  2°C/60% RH  5% RH", "25 ± 2°C/60% RH ± 5% RH"),
+        (" Pharmaceutical Development", "• Pharmaceutical Development"),
+        ("    ", "≤ ≥ × μ Δ"),
+        # ordinary text, and a Symbol byte with no Unicode equivalent, are left alone
+        ("25°C ± 2°C", "25°C ± 2°C"),
+        ("", ""),
+    ],
+)
+def test_decode_symbol_font(raw: str, expected: str) -> None:
+    assert decode_symbol_font(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("font", "expected"),
+    [("SymbolMT", True), ("ABCDEF+Symbol", True), ("Wingdings", False), ("ArialMT", False)],
+)
+def test_is_symbol_font(font: str, expected: bool) -> None:
+    assert is_symbol_font(font) is expected
+
+
+# superscript digits/symbols glued to a word are markers; exponents and ordinals are not
+@pytest.mark.parametrize(
+    ("text", "superscript", "preceding", "expected"),
+    [
+        # markers from Q8(R2): "design space¹", "quality*", "(PAT)*"
+        ("1", True, "shows how concepts and tools (e.g., design space", True),
+        ("*", True, "It is important to recognize that quality", True),
+        ("*", True, "process analytical technology (PAT)", True),
+        ("1", True, "release testing", True),
+        # exponents: after a digit or a unit
+        ("6", True, "a count of 10", False),
+        ("2", True, "surface area in m", False),
+        ("3", True, "volume in cm", False),
+        # ordinal suffix (Q9 "2nd Edition"), a non-superscript digit, an empty span
+        ("nd", True, ", 2", False),
+        ("1", False, "design space", False),
+        (" ", True, "Pharmaceutical Quality System). ", False),
+        # a digit with nothing before it on the line is kept
+        ("1", True, "", False),
+    ],
+)
+def test_is_footnote_marker(text: str, superscript: bool, preceding: str, expected: bool) -> None:
+    assert is_footnote_marker(text, superscript, preceding) is expected
 
 
 # ---------------------------------------------------------------------------
@@ -139,7 +205,7 @@ def test_ingest_rejects_empty_manifest(tmp_path: Path) -> None:
 # Q1A's Document record: page count, title, sha256, 1-based pages, title text on page 1
 def test_document_metadata(ich_settings: Settings) -> None:
     entry = _entry("ich-q1a-r2")
-    document, pages = extract_pages(entry, CORPUS_DIR, ich_settings.min_page_chars)
+    document, pages = extract_pages(entry, ich_settings)
     assert document.num_pages == 24
     assert document.title == entry.title
     assert document.sha256 == hashlib.sha256((CORPUS_DIR / entry.file).read_bytes()).hexdigest()
@@ -150,28 +216,108 @@ def test_document_metadata(ich_settings: Settings) -> None:
 # Q1A's blank page 4 is skipped and logged; every other page is kept
 def test_blank_page_is_skipped(ich_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
     # Q1A(R2) page 4 is an intentionally blank page in the original PDF
-    _, pages = extract_pages(_entry("ich-q1a-r2"), CORPUS_DIR, ich_settings.min_page_chars)
+    _, pages = extract_pages(_entry("ich-q1a-r2"), ich_settings)
     numbers = [p.page for p in pages]
     assert 4 not in numbers
     assert numbers == [n for n in range(1, 25) if n != 4]
     assert "ich-q1a-r2 p4: skipped" in caplog.text
 
 
-# Q6A's image-only decision-tree pages (26-35) are skipped; page 25 with text above 80 chars is kept
+# Q6A's image-only decision-tree pages (26-35) are skipped, and so is page 25: once its running
+# header is removed, only the 44-char heading "6. ATTACHMENTS Decision Trees #1 through #8" and
+# the page number are left, under the 80-char minimum
 def test_image_only_pages_are_skipped(ich_settings: Settings) -> None:
     # Q6A pages 26-35 are decision-tree images; only the running header + page number extract
-    _, pages = extract_pages(_entry("ich-q6a"), CORPUS_DIR, ich_settings.min_page_chars)
+    _, pages = extract_pages(_entry("ich-q6a"), ich_settings)
     numbers = {p.page for p in pages}
-    assert 25 in numbers  # "6. ATTACHMENTS Decision Trees #1 through #8" over 80 chars
-    assert numbers.isdisjoint(range(26, 36))
+    assert 24 in numbers
+    assert numbers.isdisjoint(range(25, 36))
 
 
 # a row of Q1A's storage-conditions table comes out as one intact paragraph
 def test_table_row_extracts_as_one_paragraph(ich_settings: Settings) -> None:
     # Q1A(R2) section 2.1.7.1, general case storage conditions table (page 9)
-    _, pages = extract_pages(_entry("ich-q1a-r2"), CORPUS_DIR, ich_settings.min_page_chars)
+    _, pages = extract_pages(_entry("ich-q1a-r2"), ich_settings)
     page9 = next(p for p in pages if p.page == 9)
     assert "Accelerated 40°C ± 2°C/75% RH ± 5% RH 6 months" in page9.text.split(PARAGRAPH_SEP)
+
+
+# Q1A p9 sets some ± in the Symbol font; they come out as real ± like the rest of the table
+def test_symbol_font_plus_minus_is_decoded(ich_settings: Settings) -> None:
+    _, pages = extract_pages(_entry("ich-q1a-r2"), ich_settings)
+    page9 = next(p for p in pages if p.page == 9)
+    assert "performed at 25 ± 2°C/60% RH ± 5% RH or 30°C ± 2°C/65% RH ± 5% RH." in page9.text
+
+
+# no private-use characters (undecoded symbol-font glyphs) reach any stored page
+@pytest.mark.parametrize("doc_id", EXPECTED_DOC_IDS)
+def test_no_private_use_characters(ich_settings: Settings, doc_id: str) -> None:
+    _, pages = extract_pages(_entry(doc_id), ich_settings)
+    leftovers = {c for p in pages for c in p.text if 0xE000 <= ord(c) <= 0xF8FF}
+    assert leftovers == set()
+
+
+# Q8(R2)'s footnote markers are dropped instead of gluing onto the word ("space1", "quality*")
+def test_footnote_markers_are_dropped(ich_settings: Settings) -> None:
+    _, pages = extract_pages(_entry("ich-q8-r2"), ich_settings)
+    by_number = {p.page: p.text for p in pages}
+    assert "principles of quality by design (QbD)" in by_number[13]
+    assert "tools (e.g., design space) outlined" in by_number[13]
+    assert "recognize that quality cannot be tested" in by_number[5]
+    text = "\n".join(by_number.values())
+    assert not re.search(r"\b(space|quality|lifecycle|design|testing)[1*]", text)
+
+
+# a paragraph on every page is found; page numbers differ on each page, so they are not
+def test_repeated_paragraph_found_but_not_page_numbers() -> None:
+    pages = [[HEADER, str(n), f"body text {n}"] for n in range(1, 5)]
+    assert find_repeated_paragraphs(pages, min_fraction=0.5, min_pages=3) == {HEADER: 4}
+
+
+# a paragraph on exactly half the pages counts as repeated; one page fewer does not
+def test_repeated_paragraph_threshold_is_inclusive() -> None:
+    on_three = [[HEADER, "a"], [HEADER, "b"], [HEADER, "c"], ["d"], ["e"], ["f"]]
+    assert find_repeated_paragraphs(on_three, min_fraction=0.5, min_pages=3) == {HEADER: 3}
+    on_two = [[HEADER, "a"], [HEADER, "b"], ["c"], ["d"], ["e"], ["f"]]
+    assert find_repeated_paragraphs(on_two, min_fraction=0.5, min_pages=2) == {}
+
+
+# in a 2-page document a paragraph on both pages (100%) is kept: below the 3-page minimum
+def test_short_document_keeps_its_paragraphs() -> None:
+    pages = [[HEADER, "a"], [HEADER, "b"]]
+    assert find_repeated_paragraphs(pages, min_fraction=0.5, min_pages=3) == {}
+
+
+# blank pages don't count toward the total, and a paragraph twice on one page counts once
+def test_blank_pages_and_same_page_repeats_dont_skew_counts() -> None:
+    pages = [[HEADER, HEADER, "a"], [HEADER, "b"], [HEADER, "c"], [], [], [], [], []]
+    assert find_repeated_paragraphs(pages, min_fraction=0.5, min_pages=3) == {HEADER: 3}
+
+
+# on the real PDFs, each document's running header is the only paragraph found as repeated
+@pytest.mark.parametrize("doc_id", EXPECTED_DOC_IDS)
+def test_only_the_running_header_is_repeated(ich_settings: Settings, doc_id: str) -> None:
+    with pymupdf.open(CORPUS_DIR / _entry(doc_id).file) as pdf:
+        pages = [extract_page_paragraphs(page) for page in pdf]
+    found = find_repeated_paragraphs(
+        pages,
+        ich_settings.repeated_paragraph_min_fraction,
+        ich_settings.repeated_paragraph_min_pages,
+    )
+    assert set(found) == {RUNNING_HEADERS[doc_id]}
+
+
+# Q10's header is removed from every page and logged, but longer paragraphs quoting it survive
+def test_running_header_removed_but_mentions_survive(
+    ich_settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="groundwork.ingest")
+    _, pages = extract_pages(_entry("ich-q10"), ich_settings)
+    paragraphs = [para for page in pages for para in page.text.split(PARAGRAPH_SEP)]
+    assert "Pharmaceutical Quality System" not in paragraphs
+    toc_line = "4.1 Management Review of the Pharmaceutical Quality System"
+    assert any(para.startswith(toc_line) for para in paragraphs)
+    assert "ich-q10: removed paragraph repeated on 18/" in caplog.text
 
 
 # every "word-\nword" in the raw PDF is stored as "word-word"; normalization never glues it
@@ -181,7 +327,7 @@ def test_line_end_compounds_survive(ich_settings: Settings, doc_id: str) -> None
     with pymupdf.open(CORPUS_DIR / entry.file) as pdf:
         raw = "\n".join(page.get_text("text") for page in pdf)
     split_pairs = re.findall(r"([A-Za-z0-9]+)-\n([A-Za-z0-9]+)", raw)
-    _, pages = extract_pages(entry, CORPUS_DIR, ich_settings.min_page_chars)
+    _, pages = extract_pages(entry, ich_settings)
     text = "\n".join(p.text for p in pages)
     for left, right in split_pairs:
         assert f"{left}-{right}" in text
@@ -195,7 +341,7 @@ def test_line_end_compounds_survive(ich_settings: Settings, doc_id: str) -> None
 def test_missing_pdf_raises(tmp_path: Path) -> None:
     entry = ManifestEntry(doc_id="ich-q99", file="Q99.pdf", title="Does not exist")
     with pytest.raises(FileNotFoundError):
-        extract_pages(entry, CORPUS_DIR, min_page_chars=80)
+        extract_pages(entry, Settings(corpus_dir=CORPUS_DIR))
 
 
 # a password-protected copy of Q10 raises a clear "encrypted" error
@@ -209,7 +355,7 @@ def test_encrypted_pdf_raises(ich_settings: Settings, tmp_path: Path) -> None:
         )
     entry = ManifestEntry(doc_id="ich-q10", file="Q10_locked.pdf", title="Q10")
     with pytest.raises(ValueError, match="encrypted"):
-        extract_pages(entry, tmp_path, min_page_chars=80)
+        extract_pages(entry, ich_settings.model_copy(update={"corpus_dir": tmp_path}))
 
 
 # ---------------------------------------------------------------------------

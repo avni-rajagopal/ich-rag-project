@@ -1,4 +1,4 @@
-.PHONY: install corpus ingest test
+.PHONY: install corpus ingest test sanity
 
 # create .venv with every dependency pinned in uv.lock
 install:
@@ -15,3 +15,9 @@ ingest:
 # run the test suite (tests that need the PDFs are skipped if they are missing)
 test:
 	uv run pytest
+
+# eyeball the built index: extraction quality, then embeddings (re-embeds every chunk, ~1 min)
+# pass seed=N to sample different random chunks, e.g. make sanity seed=7
+sanity:
+	uv run python scripts/sanity_check.py $(seed)
+	uv run python scripts/sanity_embeddings.py $(seed)

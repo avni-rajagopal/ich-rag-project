@@ -104,6 +104,24 @@ class Chunk(SourceSpan):
         return self
 
 
+class SearchHit(_Frozen):
+    """One retrieval result, recording which retriever(s) found it and at what rank."""
+
+    chunk: Chunk
+    # higher = better - for hybrid this is RRF , else the retriever's own
+    score: float
+    # 1-based rank in each retriever's list; None if retriever did not return this chunk
+    bm25_rank: int | None = Field(default=None, ge=1)
+    dense_rank: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _check_found_by_something(self) -> Self:
+        """A hit must come from at least one retriever."""
+        if self.bm25_rank is None and self.dense_rank is None:
+            raise ValueError("SearchHit needs a bm25_rank or a dense_rank")
+        return self
+
+
 class Citation(SourceSpan):
     """An exact, verifiable pointer to the source text supporting a claim."""
 

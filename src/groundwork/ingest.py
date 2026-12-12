@@ -1,6 +1,7 @@
 """PDF ingestion: PDF -> normalized pages -> chunks -> SQLite.
 
-Part 1: extract each page's text and normalize it. The normalized page text is the coordinate
+Part 1: extract each page's paragraphs and normalize them, then drop running headers/footers
+(paragraphs repeated on most pages of a document). The resulting page text is the coordinate
 space for every chunk and citation offset, so it is computed exactly once here and never
 modified afterwards.
 Part 2: split each page into overlapping chunks by choosing offsets into that text; chunk text
@@ -11,16 +12,19 @@ Part 3: write the result to SQLite (documents / pages / chunks + FTS5) and expos
 
 import hashlib
 import logging
+import math
 import re
 import sqlite3
 import tomllib
 import unicodedata
+from collections import Counter
 from pathlib import Path
 
 import pymupdf
 
 from groundwork.config import Settings
 from groundwork.models import Chunk, Document, ManifestEntry, Page
+from groundwork.symbol_font import decode_symbol_font, is_symbol_font
 
 log = logging.getLogger(__name__)
 
@@ -33,6 +37,14 @@ _SORT_BLOCKS = False
 PARAGRAPH_SEP = "\n\n"
 
 _CONTROL_CHARS = re.compile(r"[\x00-\x08\x0e-\x1f\x7f]")
+
+# footnote markers (see is_footnote_marker): symbols that are always markers when superscript,
+# punctuation a marker can follow, and the shortest word a numeric marker can follow - shorter
+# words are units ("m", "cm", "mm"), so a superscript digit after them is an exponent
+_FOOTNOTE_SYMBOLS = frozenset("*†‡§¶")
+_CLOSING_PUNCTUATION = frozenset(")]}.,;:\"'’”")
+_MIN_FOOTNOTED_WORD = 3
+_TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
 _WHITESPACE = re.compile(r"\s+")
 
 # "sentence end" = . ! or ? followed by whitespace - matches abbreviations like e.g., may need to revisit
@@ -70,45 +82,100 @@ def normalize_block(raw: str) -> str:
     return _WHITESPACE.sub(" ", text).strip()
 
 
-def extract_page_text(page: pymupdf.Page) -> str:
-    """Return the normalized text of one page: non-empty text blocks joined by ``PARAGRAPH_SEP``."""
-    blocks = page.get_text("blocks", flags=_TEXT_FLAGS, sort=_SORT_BLOCKS)
-    # Block tuples are (x0, y0, x1, y1, text, block_no, block_type); type 1 is an image.
-    paragraphs = (normalize_block(b[4]) for b in blocks if b[6] == 0)
-    # repeated headers/footers (guideline title, page numbers) are kept as ordinary paragraphs - may need to revisit
-    return PARAGRAPH_SEP.join(p for p in paragraphs if p)
+def is_footnote_marker(text: str, superscript: bool, preceding: str) -> bool:
+    """True if a span is a footnote marker to drop rather than text that belongs to the word.
+
+    Markers ("design space¹", "quality*") lose their raised position in extracted text, so they
+    glue onto the word ("space1") and BM25 can no longer match it. A marker is a superscript
+    span of only digits or footnote symbols (* † ‡ § ¶). ``preceding`` is the text before it on
+    the same line. Symbols are always markers. Digits are markers only after a word of 3+
+    letters or after closing punctuation; after a digit ("10⁶") or a short word, i.e. a unit
+    ("m²", "cm³"), they are exponents and kept. Superscript letters ("2nd") are always kept.
+    """
+    marker = text.strip()
+    if not superscript or not marker:
+        return False
+    if all(c in _FOOTNOTE_SYMBOLS for c in marker):
+        return True
+    if not marker.isdigit():
+        return False
+    last_char = preceding[-1:]
+    if last_char and last_char in _CLOSING_PUNCTUATION:
+        return True
+    word = _TRAILING_LETTERS.search(preceding)
+    return word is not None and len(word.group()) >= _MIN_FOOTNOTED_WORD
 
 
-def extract_pages(
-    entry: ManifestEntry, corpus_dir: Path, min_page_chars: int
-) -> tuple[Document, list[Page]]:
+def _block_text(block: dict) -> str:
+    """Rebuild one text block's raw text from its spans, decoding fonts and dropping markers.
+
+    Produces the same text as PyMuPDF's "blocks" output (spans concatenated, lines joined by
+    newlines), except that Symbol-font characters are decoded (see ``symbol_font``) and
+    footnote markers (see ``is_footnote_marker``) are left out.
+    """
+    lines = []
+    for line in block["lines"]:
+        text = ""
+        for span in line["spans"]:
+            span_text = span["text"]
+            if is_symbol_font(span["font"]):
+                span_text = decode_symbol_font(span_text)
+            superscript = bool(span["flags"] & pymupdf.TEXT_FONT_SUPERSCRIPT)
+            if is_footnote_marker(span_text, superscript, text):
+                continue
+            text += span_text
+        lines.append(text)
+    return "\n".join(lines)
+
+
+def extract_page_paragraphs(page: pymupdf.Page) -> list[str]:
+    """Return the normalized, non-empty text blocks of one page, in PDF order.
+
+    Works span by span ("dict" output) rather than on plain block text, because decoding the
+    Symbol font and spotting footnote markers both need each span's font and flags.
+    """
+    blocks = page.get_text("dict", flags=_TEXT_FLAGS, sort=_SORT_BLOCKS)["blocks"]
+    # block type 1 is an image
+    paragraphs = (normalize_block(_block_text(b)) for b in blocks if b["type"] == 0)
+    return [p for p in paragraphs if p]
+
+
+def find_repeated_paragraphs(
+    pages: list[list[str]], min_fraction: float, min_pages: int
+) -> dict[str, int]:
+    """Find running headers/footers: paragraphs repeated word-for-word on many pages of one document.
+
+    ``pages`` holds each page's paragraphs. A paragraph counts at most once per page, and only
+    pages with some text count toward the total, so blank pages don't dilute the share. Returns
+    each repeated paragraph with the number of pages it appears on.
+
+    Matching is exact, so page numbers ("13", "14", ...) are never caught: treating digits as
+    wildcards would also catch real bare numbers (years in document histories, axis labels).
+    """
+    with_text = [paragraphs for paragraphs in pages if paragraphs]
+    counts = Counter(p for paragraphs in with_text for p in set(paragraphs))
+    threshold = max(min_pages, math.ceil(min_fraction * len(with_text)))
+    return {p: n for p, n in counts.items() if n >= threshold}
+
+
+def extract_pages(entry: ManifestEntry, settings: Settings) -> tuple[Document, list[Page]]:
     """Parse one manifest entry's PDF into its ``Document`` record and the pages worth indexing.
 
-    Pages with fewer than ``min_page_chars`` characters of extracted text (blank pages,
-    scanned images without OCR, a lone page number) are skipped and logged.
+    Running headers/footers (see ``find_repeated_paragraphs``) are removed from every page and
+    logged. Pages left with fewer than ``settings.min_page_chars`` characters (blank pages,
+    scanned images without OCR, a page that was only a header) are then skipped and logged.
     Raises ``FileNotFoundError`` if the PDF is missing, ``ValueError`` if it is encrypted;
     PyMuPDF raises on corrupt files.
     """
     doc_id = entry.doc_id
-    pdf_path = corpus_dir / entry.file
+    pdf_path = settings.corpus_dir / entry.file
     sha256 = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
 
     with pymupdf.open(pdf_path) as pdf:
         if pdf.needs_pass:
             raise ValueError(f"{pdf_path.name} is encrypted; cannot extract text")
-
-        pages: list[Page] = []
-        for index, pdf_page in enumerate(pdf):
-            page_number = index + 1  # PyMuPDF is 0-based; our contract is 1-based
-            text = extract_page_text(pdf_page)
-            if len(text) < min_page_chars:
-                log.warning(
-                    "%s p%d: skipped, only %d chars extracted (scanned or blank?)",
-                    doc_id, page_number, len(text),
-                )
-                continue
-            pages.append(Page(doc_id=doc_id, page=page_number, text=text))
-
+        # all pages first: a paragraph can only be judged "repeated" against the whole document
+        page_paragraphs = [extract_page_paragraphs(pdf_page) for pdf_page in pdf]
         document = Document(
             doc_id=doc_id,
             title=entry.title,
@@ -117,6 +184,30 @@ def extract_pages(
             num_pages=pdf.page_count,
             sha256=sha256,
         )
+
+    repeated = find_repeated_paragraphs(
+        page_paragraphs,
+        settings.repeated_paragraph_min_fraction,
+        settings.repeated_paragraph_min_pages,
+    )
+    pages_with_text = sum(1 for paragraphs in page_paragraphs if paragraphs)
+    for paragraph, n in repeated.items():
+        log.info(
+            "%s: removed paragraph repeated on %d/%d pages: %r",
+            doc_id, n, pages_with_text, paragraph[:70],
+        )
+
+    pages: list[Page] = []
+    for index, paragraphs in enumerate(page_paragraphs):
+        page_number = index + 1  # PyMuPDF is 0-based; our contract is 1-based
+        text = PARAGRAPH_SEP.join(p for p in paragraphs if p not in repeated)
+        if len(text) < settings.min_page_chars:
+            log.warning(
+                "%s p%d: skipped, only %d chars extracted (scanned or blank?)",
+                doc_id, page_number, len(text),
+            )
+            continue
+        pages.append(Page(doc_id=doc_id, page=page_number, text=text))
 
     if not pages:
         log.warning("%s: no pages had extractable text; nothing will be indexed", doc_id)
@@ -366,7 +457,7 @@ def ingest(settings: Settings) -> tuple[int, int, int]:
         for entry in entries:
             # bad PDF aborts run, so no partial index
             # can wrap with try/except if dumps get bigger
-            document, pages = extract_pages(entry, settings.corpus_dir, settings.min_page_chars)
+            document, pages = extract_pages(entry, settings)
             chunks = chunk_pages(pages, settings.chunk_size, settings.chunk_overlap)
             write_document(conn, document, pages, chunks)
             n_pages += len(pages)

@@ -2,19 +2,53 @@
 
 The PDFs live in ``data/raw/`` (gitignored), so tests that need them are skipped with a clear
 message on a fresh clone; see the README for the download step. Pure-function tests still run.
+
+The session index uses the real embedding model (~1 min to embed the corpus). Tests that build
+their own index pass ``fake_embedder`` instead, since they test the rebuild, not the vectors.
 """
 
+import hashlib
 import sqlite3
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from groundwork.config import Settings
+from groundwork.embed import normalize_rows
 from groundwork.ingest import ingest, load_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = REPO_ROOT / "corpus.toml"
 CORPUS_DIR = REPO_ROOT / "data" / "raw"
+
+
+class FakeEmbedder:
+    """Deterministic stand-in for the real model, for tests that rebuild the index.
+
+    Each text's vector is seeded from its sha256, so the same text always gets the same vector
+    and different texts get unrelated ones. Instant, but the similarities mean nothing.
+    """
+
+    model_name = "fake-hash"
+    dim = 8
+
+    def _vector(self, text: str) -> np.ndarray:
+        seed = int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "little")
+        return np.random.default_rng(seed).standard_normal(self.dim)
+
+    def embed_documents(self, texts: list[str]) -> np.ndarray:
+        if not texts:
+            return np.empty((0, self.dim), dtype=np.float32)
+        return normalize_rows(np.stack([self._vector(t) for t in texts]))
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return normalize_rows(self._vector(text))
+
+
+@pytest.fixture
+def fake_embedder() -> FakeEmbedder:
+    return FakeEmbedder()
 
 
 def _corpus_missing() -> list[str]:

@@ -6,8 +6,9 @@ space for every chunk and citation offset, so it is computed exactly once here a
 modified afterwards.
 Part 2: split each page into overlapping chunks by choosing offsets into that text; chunk text
 is always a slice of the page text, so the offset invariant holds by construction.
-Part 3: write the result to SQLite (documents / pages / chunks + FTS5) and expose
-``python -m groundwork.ingest``. Every run is a full rebuild.
+Part 3: write the result to SQLite (documents / pages / chunks + FTS5, plus one embedding per
+chunk and the index metadata) and expose ``python -m groundwork.ingest``. Every run is a full
+rebuild.
 """
 
 import hashlib
@@ -15,14 +16,17 @@ import logging
 import math
 import re
 import sqlite3
+import time
 import tomllib
 import unicodedata
 from collections import Counter
 from pathlib import Path
 
+import numpy as np
 import pymupdf
 
 from groundwork.config import Settings
+from groundwork.embed import Embedder, FastEmbedder
 from groundwork.models import Chunk, Document, ManifestEntry, Page
 from groundwork.symbol_font import decode_symbol_font, is_symbol_font
 
@@ -339,6 +343,11 @@ def chunk_pages(pages: list[Page], chunk_size: int, chunk_overlap: int) -> list[
 # in the phrase, but retrieve.py should OR terms or query terms separately to avoid this.
 #
 # May need to change tokenizer from SQLite default, which does not stem
+#
+# chunk_embeddings: one vector per chunk, stored as little-endian float32 bytes (dim * 4 bytes);
+# decode with np.frombuffer(blob, dtype="<f4"). Vectors are L2-normalized, so cosine = dot product.
+# index_meta: what the index was built with (embedding_model, dim, chunk_size, chunk_overlap),
+# all stored as text. Search checks embedding_model/dim against the settings before running.
 
 _SCHEMA = """
 CREATE TABLE documents (
@@ -372,6 +381,17 @@ CREATE TABLE chunks (
 CREATE VIRTUAL TABLE chunks_fts USING fts5(
     chunk_id UNINDEXED,
     text
+);
+
+CREATE TABLE chunk_embeddings (
+    chunk_id TEXT PRIMARY KEY,
+    vector   BLOB NOT NULL,
+    FOREIGN KEY (chunk_id) REFERENCES chunks(chunk_id)
+);
+
+CREATE TABLE index_meta (
+    key   TEXT PRIMARY KEY,
+    value TEXT NOT NULL
 );
 """
 
@@ -433,17 +453,56 @@ def write_document(
     )
 
 
-def ingest(settings: Settings) -> tuple[int, int, int]:
+def write_embeddings(
+    conn: sqlite3.Connection,
+    chunks: list[Chunk],
+    vectors: np.ndarray,
+    dim: int,
+) -> None:
+    """Insert one vector per chunk. Call after ``write_document``: each row's chunk must exist."""
+    if vectors.shape != (len(chunks), dim):
+        raise ValueError(
+            f"expected embeddings of shape {(len(chunks), dim)}, got {vectors.shape}"
+        )
+    # pin dtype and byte order so the BLOB decodes the same on any machine
+    blobs = vectors.astype("<f4", copy=False)
+    conn.executemany(
+        "INSERT INTO chunk_embeddings (chunk_id, vector) VALUES (?, ?)",
+        [(c.chunk_id, blob.tobytes()) for c, blob in zip(chunks, blobs, strict=True)],
+    )
+
+
+def write_index_meta(conn: sqlite3.Connection, settings: Settings, embedder: Embedder) -> None:
+    """Record what the index was built with, so search can refuse a mismatched model."""
+    meta = {
+        "embedding_model": embedder.model_name,
+        "dim": embedder.dim,
+        "chunk_size": settings.chunk_size,
+        "chunk_overlap": settings.chunk_overlap,
+    }
+    conn.executemany(
+        "INSERT INTO index_meta (key, value) VALUES (?, ?)",
+        [(key, str(value)) for key, value in meta.items()],
+    )
+
+
+def ingest(settings: Settings, embedder: Embedder | None = None) -> tuple[int, int, int]:
     """Rebuild the SQLite index from the manifest. Returns (documents, pages, chunks) written.
 
     Writes to a sibling ``*.tmp`` file and replaces ``db_path`` only on success, so a failed
     run leaves any previous index untouched. ``sqlite3.executescript`` commits as it goes,
     which is why we cannot rebuild in place safely.
+
+    ``embedder`` defaults to the configured ``FastEmbedder``; tests can pass a fake one.
     """
     # no manifest throws error; all docs must be in manifest
     entries = load_manifest(settings.manifest_path)
     if not entries:
         raise ValueError(f"{settings.manifest_path} lists no documents")
+
+    # load the model before touching the DB, so a failed download fails fast with nothing to clean up
+    if embedder is None:
+        embedder = FastEmbedder.from_settings(settings)
 
     # builds in db.tmp file, then os.replace with .db if everything works
     # this is to avoid destroying a working index w corrupted data
@@ -452,6 +511,7 @@ def ingest(settings: Settings) -> tuple[int, int, int]:
     conn = connect(tmp_path)
     try:
         init_schema(conn)
+        write_index_meta(conn, settings, embedder)
         n_pages = 0
         n_chunks = 0
         for entry in entries:
@@ -460,9 +520,16 @@ def ingest(settings: Settings) -> tuple[int, int, int]:
             document, pages = extract_pages(entry, settings)
             chunks = chunk_pages(pages, settings.chunk_size, settings.chunk_overlap)
             write_document(conn, document, pages, chunks)
+            # one document at a time keeps memory bounded; embed_documents batches internally
+            started = time.perf_counter()
+            vectors = embedder.embed_documents([c.text for c in chunks])
+            write_embeddings(conn, chunks, vectors, embedder.dim)
             n_pages += len(pages)
             n_chunks += len(chunks)
-            log.info("%s: wrote %d chunks", document.doc_id, len(chunks))
+            log.info(
+                "%s: wrote %d chunks (embedded in %.1fs)",
+                document.doc_id, len(chunks), time.perf_counter() - started,
+            )
         conn.commit()
     except Exception:
         conn.close()

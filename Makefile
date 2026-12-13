@@ -16,8 +16,9 @@ ingest:
 test:
 	uv run pytest
 
-# eyeball the built index: extraction quality, then embeddings (re-embeds every chunk, ~1 min)
+# eyeball the built index: extraction quality, then the stored embeddings
 # pass seed=N to sample different random chunks, e.g. make sanity seed=7
+# pass reembed=1 to re-embed every chunk with the configured model instead (~1 min)
 sanity:
 	uv run python scripts/sanity_check.py $(seed)
-	uv run python scripts/sanity_embeddings.py $(seed)
+	uv run python scripts/sanity_embeddings.py $(seed) $(if $(reembed),--reembed)

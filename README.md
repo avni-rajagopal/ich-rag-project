@@ -2,7 +2,7 @@
 
 ## Setup
 
-Requires Python 3.11 and [uv](https://docs.astral.sh/uv/).
+Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
 
 ```bash
 make install   # create .venv with all dependencies (uv sync)
@@ -22,7 +22,7 @@ The demo corpus is five public ICH quality guidelines: Q1A(R2), Q6A, Q8(R2), Q9(
 
 ### Ingest
 
-`make ingest` extracts and normalizes each page's text, splits pages into overlapping chunks, and writes documents, pages, chunks, and an FTS5 (BM25) index to `data/index.db`. Every run rebuilds into a temp file and replaces only if successful.
+`make ingest` extracts and normalizes each page's text, splits pages into overlapping chunks, and writes documents, pages, chunks, an FTS5 (BM25) index, and embeddings using `embed.py` to `data/index.db`. Every run rebuilds into a temp file and replaces only if successful. The model, dimension, chunk size, and chunk overlap are saved as metadata. Ingestion uses the real model to create embeddings, so it downloads on first run (needs a network connection). Runs take ~1 minute on CPU for the demo corpus.
 
 Any paragraph repeated word-for-word on at least half of a document's pages, and on at least 3, is removed before paragraphs are chunked; this targets headers. Some repeated passages still make it through to avoid cutting actually relevant text that happens to be repeated (ex ich-q6a:p17 and p20 is the only case in the demo).
 
@@ -34,8 +34,7 @@ Symbol font gets decoded to Unicode in `symbol_font.py` using a table. Footnote 
 
 `make test` to run. Most use the demo corpus (real ICH PDFs). Tests skip if missing PDFs and name the missing files.
 
-Embedding tests use the real model, downloaded on first use (thus first run needs a
-network connection).
+Some ingest tests, specifically those that build an index, use a fake embedder defined in `conftest.py` for speed.  Other tests use the real embeddings but use them across tests rather than re-embedding for each test. Tests specifically for embedding use the real model, downloaded on first use (thus, the first run needs a network connection).
 
 ### Sanity Check
 
@@ -49,15 +48,15 @@ network connection).
 5. 4 fixed queries' BM25 top 3 hits, with highlighted snippets.
 
 **Embeddings (`scripts/sanity_embeddings.py`)**
-1. Model details: name, vector size, number of embedded chunks, time taken (including model load)
-2. Shortest / longest vector length (1.0s expected), # of zero vectors / vectors containing NaN.
+1. Configured model vs the model, vector size, and chunk settings the index was built with (from `index_meta`); number of chunks with a stored vector. Stops if the index was built with a different model.
+2. Shortest / longest vector length (1.0 expected), # of zero vectors / vectors containing NaN.
 3. Cosine similarity across all chunk pairs: min, 5th percentile, median, 95th percentile, max, AND median for pairs from the same document vs different documents.
 4. Number of chunk pairs with cosine ≥ 0.98, 10 most similar pairs with snippets.
 5. 3 random chunks and their 3 most similar chunks / scores; changes with `seed`
 6. 8 fixed queries with Dense vs BM25 top 5 side by side, indicating overlap, including snippets of top dense hit.
 7. Top 5 dense hits for 2 paraphrased queries, with and without BGE's search instruction.
 
-Takes ~1 minute to re-embed everything (ingest only writes text, not vectors -> this will change once ingest also embeds). Use `seed=N` to see different random chunks.
+Checks the vectors stored in the index (the ones search uses), so run `make ingest` first after any change to extraction, chunking, or the model. Use `seed=N` to see different random chunks. Use `reembed=1` to ignore  stored vectors and re-embed every chunk (this takes ~1 min) so one can try a different model without rebuilding the index: `GROUNDWORK_EMBEDDING_MODEL=... make sanity reembed=1`.
 
 ## Decisions
 
@@ -78,4 +77,4 @@ Drawbacks:
 - **One-time download.** First run is slow; fetches the model (~64 MB) and needs a network connection. Runs from local cache after first run.
 - **Fewer reranker choices.** fastembed packages only a few cross-encoder rerankers; a different one may need `sentence-transformers` after all.
 
-To swap in a hosted model, one must write a new `Embedder` and re-run `make ingest`. The index records the model used and fails if asked to search with a different model. BGE's search instruction is added to queries but not to passages (not automatically done by fastembed, deliberate.)
+To swap in a hosted model, one must write a new `Embedder` and re-run `make ingest`. The index records the model used, planning for it to fail if asked to search with a different model. BGE's search instruction is added to queries but not to passages (not automatically done by fastembed, deliberate.)

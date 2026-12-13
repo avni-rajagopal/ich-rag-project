@@ -7,7 +7,8 @@ Layout:
     3. page extraction      - known facts about the ICH PDFs (blank pages, image-only pages,
                               running headers)
     4. chunking             - offset invariant, size, overlap, coverage over every real page
-    5. SQLite index         - schema, FTS5, idempotent rebuild, failed run keeps the old index
+    5. SQLite index         - schema, FTS5, embeddings and index_meta, idempotent rebuild,
+                              failed run keeps the old index
 """
 
 import hashlib
@@ -19,11 +20,13 @@ import tomllib
 from collections import defaultdict
 from pathlib import Path
 
+import numpy as np
 import pymupdf
 import pytest
 from pydantic import ValidationError
 
 from groundwork.config import Settings
+from groundwork.embed import Embedder
 from groundwork.ingest import (
     PARAGRAPH_SEP,
     chunk_page,
@@ -468,6 +471,7 @@ def test_index_counts_match_return_value(db: sqlite3.Connection, ich_index) -> N
     assert db.execute("SELECT count(*) FROM pages").fetchone()[0] == n_pages
     assert db.execute("SELECT count(*) FROM chunks").fetchone()[0] == n_chunks
     assert db.execute("SELECT count(*) FROM chunks_fts").fetchone()[0] == n_chunks
+    assert db.execute("SELECT count(*) FROM chunk_embeddings").fetchone()[0] == n_chunks
 
 
 # every document is stored with its ICH source URL and a valid sha256
@@ -513,26 +517,85 @@ def test_fts_chunk_ids_resolve_to_chunks(db: sqlite3.Connection) -> None:
     assert orphans == 0
 
 
-def _dump(db_path: Path) -> list[tuple]:
+# every chunk has a vector (orphan vectors without a chunk are covered by the foreign key check)
+def test_every_chunk_has_an_embedding(db: sqlite3.Connection) -> None:
+    missing = db.execute(
+        "SELECT count(*) FROM chunks c LEFT JOIN chunk_embeddings e USING (chunk_id) "
+        "WHERE e.chunk_id IS NULL"
+    ).fetchone()[0]
+    assert missing == 0
+
+
+# index_meta records the real model, its vector size and the chunking settings of this build
+def test_index_meta_records_build_settings(db: sqlite3.Connection, ich_settings: Settings) -> None:
+    meta = dict(db.execute("SELECT key, value FROM index_meta"))
+    assert meta == {
+        "embedding_model": ich_settings.embedding_model,
+        "dim": "384",  # bge-small-en-v1.5
+        "chunk_size": str(ich_settings.chunk_size),
+        "chunk_overlap": str(ich_settings.chunk_overlap),
+    }
+
+
+# every stored vector is dim float32s long and decodes to a finite, unit-length vector
+def test_stored_embeddings_decode_to_unit_vectors(db: sqlite3.Connection) -> None:
+    dim = int(db.execute("SELECT value FROM index_meta WHERE key = 'dim'").fetchone()[0])
+    blobs = [blob for (blob,) in db.execute("SELECT vector FROM chunk_embeddings")]
+    assert all(len(blob) == dim * 4 for blob in blobs)
+    vectors = np.stack([np.frombuffer(blob, dtype="<f4") for blob in blobs])
+    assert np.isfinite(vectors).all()
+    np.testing.assert_allclose(np.linalg.norm(vectors, axis=1), 1.0, rtol=1e-5)
+
+
+def _dump(db_path: Path) -> list[list[tuple]]:
+    """Chunk rows, embedding rows and index metadata, each in a stable order."""
     with sqlite3.connect(db_path) as conn:
-        return conn.execute("SELECT * FROM chunks ORDER BY chunk_id").fetchall()
+        return [
+            conn.execute("SELECT * FROM chunks ORDER BY chunk_id").fetchall(),
+            conn.execute("SELECT * FROM chunk_embeddings ORDER BY chunk_id").fetchall(),
+            conn.execute("SELECT * FROM index_meta ORDER BY key").fetchall(),
+        ]
 
 
-# ingesting twice gives the same counts and identical chunk rows
-def test_reingest_is_idempotent(ich_settings: Settings, tmp_path: Path) -> None:
+# the tests below build their own index, so they use the fake embedder: they test the
+# rebuild, not vector quality, and the real model would add ~1 min per ingest
+
+
+# ingesting twice gives the same counts and identical chunk, embedding and metadata rows
+def test_reingest_is_idempotent(
+    ich_settings: Settings, tmp_path: Path, fake_embedder: Embedder
+) -> None:
     settings = ich_settings.model_copy(update={"db_path": tmp_path / "index.db"})
-    first = ingest(settings)
+    first = ingest(settings, fake_embedder)
     before = _dump(settings.db_path)
-    second = ingest(settings)
+    second = ingest(settings, fake_embedder)
     assert first == second
     assert _dump(settings.db_path) == before
 
 
+# each stored vector belongs to its own chunk (the vectors are not shifted or shuffled
+# between chunks), checked by re-embedding every chunk's text with the deterministic fake
+def test_embeddings_line_up_with_their_chunks(
+    ich_settings: Settings, tmp_path: Path, fake_embedder: Embedder
+) -> None:
+    settings = ich_settings.model_copy(update={"db_path": tmp_path / "index.db"})
+    ingest(settings, fake_embedder)
+    with sqlite3.connect(settings.db_path) as conn:
+        rows = conn.execute(
+            "SELECT c.text, e.vector FROM chunks c JOIN chunk_embeddings e USING (chunk_id)"
+        ).fetchall()
+    stored = np.stack([np.frombuffer(blob, dtype="<f4") for _, blob in rows])
+    expected = fake_embedder.embed_documents([text for text, _ in rows])
+    np.testing.assert_array_equal(stored, expected)
+
+
 # a run that fails partway (missing PDF) leaves the old index untouched and no .tmp file behind
-def test_failed_ingest_keeps_previous_index(ich_settings: Settings, tmp_path: Path) -> None:
+def test_failed_ingest_keeps_previous_index(
+    ich_settings: Settings, tmp_path: Path, fake_embedder: Embedder
+) -> None:
     db_path = tmp_path / "index.db"
     good = ich_settings.model_copy(update={"db_path": db_path})
-    ingest(good)
+    ingest(good, fake_embedder)
     before = _dump(db_path)
 
     # second run: Q10 is listed but its PDF is gone -> the run must abort cleanly
@@ -546,7 +609,7 @@ def test_failed_ingest_keeps_previous_index(ich_settings: Settings, tmp_path: Pa
     )
     broken = good.model_copy(update={"corpus_dir": corpus, "manifest_path": manifest})
     with pytest.raises(FileNotFoundError):
-        ingest(broken)
+        ingest(broken, fake_embedder)
 
     assert _dump(db_path) == before  # old index untouched
     assert not db_path.with_name("index.db.tmp").exists()  # no half-built file left behind

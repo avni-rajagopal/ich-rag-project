@@ -11,6 +11,8 @@ from typing import Protocol
 import numpy as np
 from fastembed import TextEmbedding
 
+from groundwork.config import Settings
+
 
 class Embedder(Protocol):
     """Anything that turns text into normalized vectors. Tests use a fake implementation."""
@@ -53,6 +55,16 @@ class FastEmbedder:
         self._batch_size = batch_size
         # None = fastembed's default (the OS temp dir, which macOS clears)
         self._model = TextEmbedding(model_name, cache_dir=str(cache_dir) if cache_dir else None)
+
+    @classmethod
+    def from_settings(cls, settings: Settings) -> "FastEmbedder":
+        """Build the configured embedder; ingest and search both use this so they always agree."""
+        return cls(
+            settings.embedding_model,
+            query_prefix=settings.embedding_query_prefix,
+            batch_size=settings.embed_batch_size,
+            cache_dir=settings.embedding_cache_dir,
+        )
 
     def embed_documents(self, texts: list[str]) -> np.ndarray:
         """Embed passages in batches; returns shape ``(len(texts), dim)``."""

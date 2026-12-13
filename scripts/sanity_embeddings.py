@@ -2,14 +2,18 @@
 
 Not a test: nothing here passes or fails. Run after ``python -m groundwork.ingest``:
 
-    uv run python scripts/sanity_embeddings.py        # random chunks with seed 0
-    uv run python scripts/sanity_embeddings.py 7      # a different random sample
+    uv run python scripts/sanity_embeddings.py             # stored vectors, random chunks with seed 0
+    uv run python scripts/sanity_embeddings.py 7           # a different random sample
+    uv run python scripts/sanity_embeddings.py --reembed   # re-embed every chunk instead
 
-Ingest does not store vectors yet, so every chunk is embedded here with the configured model
-(a few seconds on CPU). Once vectors live in the index, read them from there instead and also
-check the stored model name and dim against the settings.
+By default this checks the vectors stored in the index (the ones search will use), and stops if
+they were built with a different model than the one configured, since queries embedded by one
+model can't be compared with passages embedded by another. ``--reembed`` ignores the stored
+vectors and embeds every chunk again with the configured model (~1 min), so a different model
+(e.g. ``GROUNDWORK_EMBEDDING_MODEL=...``) can be tried without re-ingesting.
 """
 
+import argparse
 import random
 import sqlite3
 import sys
@@ -57,26 +61,69 @@ def bm25_top(conn: sqlite3.Connection, query: str, k: int) -> list[str]:
     return [chunk_id for (chunk_id,) in rows]
 
 
+def load_meta(conn: sqlite3.Connection) -> dict[str, str]:
+    """The index's build settings; empty for an index built before ingest stored embeddings."""
+    try:
+        return dict(conn.execute("SELECT key, value FROM index_meta"))
+    except sqlite3.OperationalError:
+        return {}
+
+
+parser = argparse.ArgumentParser(description="Eyeball the chunk embeddings.")
+parser.add_argument("seed", nargs="?", type=int, default=0, help="random seed for section 5")
+parser.add_argument(
+    "--reembed",
+    action="store_true",
+    help="ignore the stored vectors and embed every chunk with the configured model (~1 min)",
+)
+args = parser.parse_args()
+
 settings = Settings()
 conn = sqlite3.connect(settings.db_path)
 rows = conn.execute("SELECT chunk_id, doc_id, text FROM chunks ORDER BY chunk_id").fetchall()
 ids = [r[0] for r in rows]
 docs = np.array([r[1] for r in rows])
 texts = {r[0]: r[2] for r in rows}
+meta = load_meta(conn)
 
-# 1. model and embedding run: is it the configured model, and did every chunk get a vector?
-print("== 1. Model")
+# 1. model and index: does the index match the configured model, and does every chunk have a vector?
+print("== 1. Model and index")
 started = time.perf_counter()
-embedder = FastEmbedder(
-    settings.embedding_model,
-    query_prefix=settings.embedding_query_prefix,
-    batch_size=settings.embed_batch_size,
-    cache_dir=settings.embedding_cache_dir,
+embedder = FastEmbedder.from_settings(settings)  # embeds the queries in sections 6-7 either way
+print(
+    f"configured  model {embedder.model_name}  dim {embedder.dim}  "
+    f"(loaded in {time.perf_counter() - started:.1f}s)"
 )
-vectors = embedder.embed_documents([texts[i] for i in ids])
-elapsed = time.perf_counter() - started
-print(f"model {embedder.model_name}  dim {embedder.dim}")
-print(f"embedded {len(vectors)}/{len(ids)} chunks in {elapsed:.1f}s (includes model load)")
+if meta:
+    print(
+        f"index built model {meta.get('embedding_model')}  dim {meta.get('dim')}  "
+        f"chunk_size {meta.get('chunk_size')}  chunk_overlap {meta.get('chunk_overlap')}"
+    )
+else:
+    print("index built (no index_meta: built before ingest stored embeddings)")
+for key in ("chunk_size", "chunk_overlap"):
+    if key in meta and meta[key] != str(getattr(settings, key)):
+        print(f"note: settings say {key}={getattr(settings, key)}; the chunks below are the index's")
+
+if args.reembed:
+    started = time.perf_counter()
+    vectors = embedder.embed_documents([texts[i] for i in ids])
+    print(
+        f"re-embedded {len(vectors)}/{len(ids)} chunks in {time.perf_counter() - started:.1f}s "
+        "(stored vectors ignored)"
+    )
+else:
+    if meta.get("embedding_model") != embedder.model_name or meta.get("dim") != str(embedder.dim):
+        sys.exit(
+            "stored vectors were not built with the configured model: "
+            "re-run `make ingest`, or pass --reembed to embed with the configured model"
+        )
+    stored = dict(conn.execute("SELECT chunk_id, vector FROM chunk_embeddings"))
+    print(f"stored vectors for {sum(i in stored for i in ids)}/{len(ids)} chunks")
+    missing = [i for i in ids if i not in stored]
+    if missing:
+        sys.exit(f"{len(missing)} chunks have no stored vector (e.g. {missing[0]}): re-run `make ingest`")
+    vectors = np.stack([np.frombuffer(stored[i], dtype="<f4") for i in ids])
 
 # 2. vector health: every vector should be unit length, none empty or NaN
 print("\n== 2. Vector health")
@@ -105,7 +152,7 @@ for p in dup[np.argsort(-pair_sims[dup])][:10]:
 
 # 5. nearest neighbours of random chunks: should share a document or at least a topic
 print("\n== 5. Nearest neighbours of random chunks (pass a seed to see different ones)")
-random.seed(int(sys.argv[1]) if len(sys.argv) > 1 else 0)
+random.seed(args.seed)
 for i in random.sample(range(len(ids)), 3):
     print(f"\n--- {ids[i]}: {snippet(texts[ids[i]])!r}")
     for j in np.argsort(-sims[i])[1:4]:

@@ -1,29 +1,18 @@
 """Embedder tests against the real model: shape, dtype, unit length, and that similarity means something.
 
-The model (``BAAI/bge-small-en-v1.5``) is loaded once per session and downloaded on first use.
+The model (``BAAI/bge-small-en-v1.5``) is loaded once per session by the ``fast_embedder``
+fixture in conftest.py, and downloaded on first use.
 """
 
 import numpy as np
 import pytest
 
-from groundwork.config import Settings
 from groundwork.embed import FastEmbedder, normalize_rows
 
 TEXTS = [
     "Stability studies should include testing of those attributes susceptible to change.",
     "Accelerated testing at 40°C ± 2°C / 75% RH ± 5% RH for 6 months.",
 ]
-
-
-@pytest.fixture(scope="session")
-def fast_embedder() -> FastEmbedder:
-    settings = Settings()
-    return FastEmbedder(
-        settings.embedding_model,
-        query_prefix=settings.embedding_query_prefix,
-        batch_size=settings.embed_batch_size,
-        cache_dir=settings.embedding_cache_dir,
-    )
 
 
 # normalize_rows scales each row to length 1 as float32, and leaves an all-zero row as zeros instead of dividing by 0
@@ -70,7 +59,7 @@ def test_fastembedder_reports_model_and_dim(fast_embedder: FastEmbedder) -> None
 def test_fastembedder_query_and_passage_differ(fast_embedder: FastEmbedder) -> None:
     text = TEXTS[1]
     passage = fast_embedder.embed_documents([text])[0]
-    query = fast_embedder.embed_query(text)
+    query = fast_embedder.embed_query(text) # with BGE instruction prefix
     assert not np.allclose(passage, query)
 
 
@@ -79,3 +68,22 @@ def test_fastembedder_ranks_relevant_passage_first(fast_embedder: FastEmbedder) 
     passages = fast_embedder.embed_documents(TEXTS)
     query = fast_embedder.embed_query("what temperature and humidity for accelerated studies")
     assert int(np.argmax(passages @ query)) == 1
+
+
+# harder version: the query shares no content words with its target, the target sits among
+# unrelated ICH passages, and it must win by a clear margin rather than a near-tie
+def test_fastembedder_ranks_reworded_query_above_distractors(fast_embedder: FastEmbedder) -> None:
+    passages = [
+        *TEXTS,
+        "Photostability testing should be conducted on at least one primary batch of the drug product.",
+        "Impurities present above the identification threshold should be structurally characterised.",
+        "The analytical procedure should be validated for specificity, linearity, accuracy and precision.",
+        "A retest period may be proposed for the drug substance based on long-term data.",
+    ]
+    scores = fast_embedder.embed_documents(passages) @ fast_embedder.embed_query(
+        "which heat and moisture levels apply when stressing samples"
+    )
+    runner_up, best = np.sort(scores)[-2:]
+    assert int(np.argmax(scores)) == 1
+    # must differ by at least 0.05 score (observed gap is ~0.09 with 0.67 vs 0.58)
+    assert best - runner_up > 0.05

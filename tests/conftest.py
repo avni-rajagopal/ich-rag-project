@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 
 from groundwork.config import Settings
-from groundwork.embed import normalize_rows
+from groundwork.embed import FastEmbedder, normalize_rows
 from groundwork.ingest import ingest, load_manifest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -51,6 +51,16 @@ def fake_embedder() -> FakeEmbedder:
     return FakeEmbedder()
 
 
+@pytest.fixture(scope="session")
+def fast_embedder() -> FastEmbedder:
+    """The real configured model, loaded once per session (downloaded on first use).
+
+    Shared by the session index and the tests that embed queries against it, so both use the
+    same model and it loads only once. Don't mutate it: every later test would see the change.
+    """
+    return FastEmbedder.from_settings(Settings())
+
+
 def _corpus_missing() -> list[str]:
     """Files listed in corpus.toml that are not present in data/raw/."""
     return [e.file for e in load_manifest(MANIFEST) if not (CORPUS_DIR / e.file).exists()]
@@ -67,9 +77,11 @@ def ich_settings(tmp_path_factory: pytest.TempPathFactory) -> Settings:
 
 
 @pytest.fixture(scope="session")
-def ich_index(ich_settings: Settings) -> tuple[Settings, tuple[int, int, int]]:
+def ich_index(
+    ich_settings: Settings, fast_embedder: FastEmbedder
+) -> tuple[Settings, tuple[int, int, int]]:
     """Ingest the real corpus once; returns the settings and ingest()'s (docs, pages, chunks)."""
-    return ich_settings, ingest(ich_settings)
+    return ich_settings, ingest(ich_settings, fast_embedder)
 
 
 @pytest.fixture

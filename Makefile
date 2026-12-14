@@ -16,9 +16,10 @@ ingest:
 test:
 	uv run pytest
 
-# eyeball the built index: extraction quality, then the stored embeddings
+# eyeball the built index: extraction quality, the stored embeddings, then BM25 and dense search
 # pass seed=N to sample different random chunks, e.g. make sanity seed=7
 # pass reembed=1 to re-embed every chunk with the configured model instead (~1 min)
 sanity:
 	uv run python scripts/sanity_check.py $(seed)
 	uv run python scripts/sanity_embeddings.py $(seed) $(if $(reembed),--reembed)
+	uv run python scripts/sanity_retrieve.py

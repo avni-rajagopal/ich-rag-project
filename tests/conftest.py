@@ -22,6 +22,12 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 MANIFEST = REPO_ROOT / "corpus.toml"
 CORPUS_DIR = REPO_ROOT / "data" / "raw"
 
+# the tests pin their own embedding model instead of using the project default, so switching
+# models in config.py (or via GROUNDWORK_EMBEDDING_MODEL) doesn't break them. bge-small is the
+# fastest BGE model to load and embed with, which keeps the session index build short
+TEST_EMBEDDING_MODEL = "BAAI/bge-base-en-v1.5"
+TEST_EMBEDDING_DIM = 768
+
 
 class FakeEmbedder:
     """Deterministic stand-in for the real model, for tests that rebuild the index.
@@ -53,12 +59,12 @@ def fake_embedder() -> FakeEmbedder:
 
 @pytest.fixture(scope="session")
 def fast_embedder() -> FastEmbedder:
-    """The real configured model, loaded once per session (downloaded on first use).
+    """The real test model (``TEST_EMBEDDING_MODEL``), loaded once per session (downloaded on first use).
 
     Shared by the session index and the tests that embed queries against it, so both use the
     same model and it loads only once. Don't mutate it: every later test would see the change.
     """
-    return FastEmbedder.from_settings(Settings())
+    return FastEmbedder.from_settings(Settings(embedding_model=TEST_EMBEDDING_MODEL))
 
 
 def _corpus_missing() -> list[str]:
@@ -73,7 +79,10 @@ def ich_settings(tmp_path_factory: pytest.TempPathFactory) -> Settings:
     if missing:
         pytest.skip(f"ICH PDFs not downloaded into data/raw/: {missing}")
     db_path = tmp_path_factory.mktemp("index") / "index.db"
-    return Settings(corpus_dir=CORPUS_DIR, db_path=db_path, manifest_path=MANIFEST)
+    return Settings(
+        corpus_dir=CORPUS_DIR, db_path=db_path, manifest_path=MANIFEST,
+        embedding_model=TEST_EMBEDDING_MODEL,
+    )
 
 
 @pytest.fixture(scope="session")

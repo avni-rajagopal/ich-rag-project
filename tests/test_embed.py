@@ -1,13 +1,15 @@
 """Embedder tests against the real model: shape, dtype, unit length, and that similarity means something.
 
-The model (``BAAI/bge-small-en-v1.5``) is loaded once per session by the ``fast_embedder``
-fixture in conftest.py, and downloaded on first use.
+The model (``TEST_EMBEDDING_MODEL`` in conftest.py, pinned so a config change can't break these
+tests) is loaded once per session by the ``fast_embedder`` fixture, and downloaded on first use.
 """
 
 import numpy as np
 import pytest
 
 from groundwork.embed import FastEmbedder, normalize_rows
+
+from .conftest import TEST_EMBEDDING_DIM, TEST_EMBEDDING_MODEL
 
 TEXTS = [
     "Stability studies should include testing of those attributes susceptible to change.",
@@ -49,10 +51,10 @@ def test_documents_are_deterministic(fast_embedder: FastEmbedder) -> None:
     np.testing.assert_array_equal(first, fast_embedder.embed_documents(TEXTS))
 
 
-# the real embedder reports the configured model name and its true vector size (384 for bge-small)
+# the real embedder reports the model it was built with and that model's true vector size
 def test_fastembedder_reports_model_and_dim(fast_embedder: FastEmbedder) -> None:
-    assert fast_embedder.model_name == "BAAI/bge-small-en-v1.5"
-    assert fast_embedder.dim == 384
+    assert fast_embedder.model_name == TEST_EMBEDDING_MODEL
+    assert fast_embedder.dim == TEST_EMBEDDING_DIM
 
 
 # the same text embeds differently as a query vs a passage, because queries get the BGE instruction prefix

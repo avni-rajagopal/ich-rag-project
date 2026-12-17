@@ -5,6 +5,7 @@ Any field can be overridden with an environment variable, e.g. ``GROUNDWORK_CHUN
 """
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -41,13 +42,16 @@ class Settings(BaseSettings):
 
     # --- Retrieval ---
     # fastembed model, stored in the index at ingest - if it changes, search won't run
-    embedding_model: str = "BAAI/bge-small-en-v1.5"
+    embedding_model: str = "BAAI/bge-base-en-v1.5"
     # prepended to queries (not passages); fastembed doesn't add it for BGE models, so we do.
     # model-specific: set to "" for models that embed queries and passages the same way
     embedding_query_prefix: str = "Represent this sentence for searching relevant passages: "
     embed_batch_size: int = Field(default=64, gt=0) #not really necessary for this corpus, but if big in future, useful
     # num hits returned to caller
-    top_k: int = Field(default=5, gt=0)
+    top_k: int = Field(default=10, gt=0)
+    # retriever used when none is named (CLI --mode, later the agent's search tool);
+    # dense won the bge-base retrieval eval. Switch with GROUNDWORK_SEARCH_MODE=hybrid
+    search_mode: Literal["bm25", "dense", "hybrid"] = "dense"
     # depth of each retriever's list (BM25, dense) before fusion
     candidate_k: int = Field(default=20, gt=0)
     # RRF constant: fused score = sum of 1 / (rrf_k + rank); 60 is the value from the RRF paper

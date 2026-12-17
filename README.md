@@ -1,5 +1,16 @@
 # ICH Agentic flow and RAG pipeline project
 
+## Introduction
+
+This project is an agent loop designed to answer queries about a corpus of ICH guidelines, the international standards for drug quality and stability testing, citing its sources for responses by pointing directly back to the corpus.
+
+
+## Current progress
+
+Currently, the project has been built up to the retrieval layer. This retrieval capability will be used by the agent eventually to answer questions using citations.
+
+To try the current pipeline, run a search from the command line: see [Retrieval](#retrieval).
+
 ## Setup
 
 Requires Python 3.11+ and [uv](https://docs.astral.sh/uv/).
@@ -9,7 +20,9 @@ make install   # create .venv with all dependencies (uv sync)
 make corpus    # download the PDFs listed in corpus.toml into data/raw/
 make ingest    # build the search index at data/index.db
 make test      # run the tests
-make sanity    # run sanity check
+make sanity    # sanity-check the index, embeddings and retrieval
+make search q="query" [mode=bm25|dense|hybrid] [k=N]   # search the index from the command line
+make eval-retrieval   # recall@k and MRR for bm25 / dense / hybrid over evals/retrieval.jsonl
 ```
 
 ### Corpus
@@ -22,131 +35,157 @@ The demo corpus is five public ICH quality guidelines: Q1A(R2), Q6A, Q8(R2), Q9(
 
 ### Ingest
 
-`make ingest` extracts and normalizes each page's text, splits pages into overlapping chunks, and writes documents, pages, chunks, an FTS5 (BM25) index, and embeddings using `embed.py` to `data/index.db`. Every run rebuilds into a temp file and replaces only if successful. The model, dimension, chunk size, and chunk overlap are saved as metadata. Ingestion uses the real model to create embeddings, so it downloads on first run (needs a network connection). Runs take ~1 minute on CPU for the demo corpus.
+`make ingest` extracts and normalizes each page's text, splits pages into overlapping chunks, and writes documents, pages, chunks, an FTS5 (BM25) index, and embeddings using `embed.py` to `data/index.db`. Ingestion uses the real embedding model (~220 MB), which is downloaded on first run, so the first run needs a network connection. Runs take ~2 minutes on CPU for the demo corpus.
 
-Any paragraph repeated word-for-word on at least half of a document's pages, and on at least 3, is removed before paragraphs are chunked; this targets headers. Some repeated passages still make it through to avoid cutting actually relevant text that happens to be repeated (ex ich-q6a:p17 and p20 is the only case in the demo).
-
-Pages with almost no text left (blank or image-only) are then skipped and logged.
-
-Symbol font gets decoded to Unicode in `symbol_font.py` using a table. Footnote markers are removed, and exponents are flattened (10^6 --> 106).
+Before chunking, ingest cleans the text: it removes running headers, table of contents entries and near-empty pages, decodes Symbol-font characters to Unicode, and drops footnote markers. Details: [ENGINEERING.md](ENGINEERING.md#ingest).
 
 ### Retrieval
 
-`retrieve.py` searches the index built by `make ingest`. There are two retrievers: BM25 keyword search over the FTS5 table, and dense (embedding) search. Both return `SearchHit`s, which record the chunk, a score (higher = better), and the rank each retriever gave it.
+`retrieve.py` searches the index built by `make ingest`, with three retrievers. All return `SearchHit`s, which record the chunk, a score (higher = better), and the rank each retriever gave it.
 
-**BM25 (`bm25_search`)**
+- **Dense (`dense_search`), the default:** embeds the query with the configured `Embedder` and scores every stored chunk vector by cosine similarity. Stopwords are kept, since the model reads them as context. Any non-empty query returns `k` hits, even nonsense, because every chunk has *some* cosine similarity. [Why it's the default](#dense-retrieval-over-hybrid-retrieval).
+- **BM25 (`bm25_search`):** keyword search over the FTS5 table; `build_fts_query` first turns user text into a safe FTS5 query.
+- **Hybrid (`hybrid_search`, `rrf_fuse`):** runs both retrievers and merges their rankings with Reciprocal Rank Fusion (RRF).
 
-`build_fts_query` turns user text into a safe query rather than directly passing user text.
+Step-by-step internals of each retriever, the CLI output format, and the passage lookup API: [ENGINEERING.md](ENGINEERING.md#retrieval-methods).
 
-1. Normalizes to match normalization of page text (`normalize_block`: NFKC, soft hyphens, whitespace), lowercases.
-2. Splits into letter/digit terms, the same way the way FTS5's default `unicode61` tokenizer splits text (ex `Q1A(R2)` --> `q1a`, `r2`, `40°C ± 2°C / 75% RH` --> `40`, `c`, `2`, `75`, `rh`).
-3. Repeated terms/stopwords listed in `retrieve.py` are dropped.
-4. Quote and join terms with `OR` (ex `"q1a" OR "r2"`).
+**Search from the command line**
 
-After this, if there are no terms, it returns no hits automatically. Hits are ordered by FTS5's `bm25()`, with ties broken by `chunk_id`, so results are deterministic. `bm25()` is lower-is-better, so `SearchHit.score` is its negation. An optional `doc_ids` filter runs in the SQL query, before the result limit, so filtering never returns fewer hits than requested when more matches exist. An empty `doc_ids` list returns no hits (rather than all documents).
+```bash
+uv run python -m groundwork.retrieve "query" --mode mode -k k
+```
+
+Examples:
+```bash
+uv run python -m groundwork.retrieve "accelerated storage condition" # dense, top_k hits
+uv run python -m groundwork.retrieve "accelerated storage condition" --mode hybrid -k 3   # bm25 | dense | hybrid
+```
+
+Example output:
+```
+hybrid search, top 3 for 'accelerated storage condition'
+score = RRF over each retriever's top 20 (rrf_k 60, max 0.0328); bm25/dense = rank in that list, - = not in it
+
+ 1. 0.0323  bm25  2  dense  2  ich-q1a-r2  p.10  c1
+    Study Storage condition Minimum time period covered by data at submission Long term 5°C ± 3°C 12 months ...
+```
+
+### Retrieval eval
+
+The retrieval eval measures how high each retriever (bm25, dense, hybrid) ranks the passage that answers a question. The eval set, `evals/retrieval.jsonl`, stays fixed between runs, so scores are comparable. Each case is a question plus where its answer is; the harness runs the question through each retriever and scores where the answer's chunk lands.
+
+**Eval cases.** One JSON object per line (blank lines are skipped; anything else that isn't a valid case stops the run). Example:
+
+```json
+{"id": "kw-01", "kind": "keyword",
+ "query": "What is the storage condition in accelerated drug studies in the general case?",
+ "gold": [{"doc_id": "ich-q1a-r2", "page": 9,  "quote": "40°C ± 2°C/75% RH ± 5% RH"},
+          {"doc_id": "ich-q1a-r2", "page": 14, "quote": "40°C ± 2°C/75% RH ± 5% RH"}],
+ "notes": "Same table on p. 9 and p.14; see which gets picked."}
+```
+
+**Query kinds.** The 10 cases are 4 *keyword* questions (worded the way the guideline words it), 4 *paraphrase* questions (asked in plain language, as someone who hasn't read the guideline would), and 2 *no-answer* questions (plausible for this corpus, but not answered by it).
+
+**How a case is scored.** A chunk is a *hit* for a gold label if it is on the same doc/page and its span overlaps the quote's span by at least one character.
+
+Eval-case field reference, a worked example of reading the output, reproduction commands, and the bge-small results: [ENGINEERING.md](ENGINEERING.md#retrieval-eval).
+
+**RESULTS (bge-base-en-v1.5)**
+
+```
+rank of the first chunk that overlaps a gold quote (1 = the #1 chunk; - = none in the top 10)
+  id         kind              bm25      dense     hybrid
+  kw-01      keyword        1 (p.9)    1 (p.9)    1 (p.9)
+  kw-02      keyword              1          1          1
+  kw-03      keyword              1          1          1
+  kw-04      keyword              2          1          1
+  para-01    paraphrase           -    5 (p.7)   10 (p.7)
+  para-02    paraphrase           -   1 (p.23)   4 (p.23)
+  para-03    paraphrase           -          -          -
+  para-04    paraphrase           -          6          -
+  (p.N) = which gold page that chunk is on, for queries with several gold quotes
+
+summary over 8 answerable queries
+  mode       R@1    R@5   R@10    MRR
+  bm25      0.38   0.50   0.50  0.438
+  dense     0.62   0.75   0.88  0.671
+  hybrid    0.50   0.62   0.75  0.544
+  R@k = share of queries with a chunk in the top k that overlaps any one of its gold quotes
+  MRR = average of 1/rank from the table above (- counts as 0)
+```
+
+**RESULTING DECISIONS**
+- **bge-small → bge-base.** Dense R@10 0.62 → 0.88 and MRR 0.48 → 0.67. Gain is on paraphrase queries. Cost of 768-dim vectors rather than initial 384.
+- **top_k = 10 instead of 5.** para-04 saw a hit ranked 6th, which k=5 would lose. Cost: ~2.5k tokens of context per search.
+- **Using dense over hybrid.** See [Decisions](#dense-retrieval-over-hybrid-retrieval).
+- **Relying on LLM for abstention**. Dense cosine is not clearly lower on no-answer queries: none-01's #1 chunk scores 0.718 ([top-1 score table](ENGINEERING.md#top-1-scores)), above every paraphrase query (0.670–0.690), so no cosine threshold separates answerable from unanswerable. Abstention will rely on the LLM instead.
 
 ### Tests
 
 `make test` to run. Most use the demo corpus (real ICH PDFs). Tests skip if missing PDFs and name the missing files.
 
-Some ingest tests, specifically those that build an index, use a fake embedder defined in `conftest.py` for speed.  Other tests use the real embeddings but use them across tests rather than re-embedding for each test. Tests specifically for embedding use the real model, downloaded on first use (thus, the first run needs a network connection).
+**Some tests are written for the demo corpus.** Some tests check facts about the five demo PDFs, so they will fail if `corpus.toml` changes; for a new corpus, rewrite them with values found through `make sanity`.
 
-**Some tests are written for the demo corpus.** The tests below in `tests/test_ingest.py` and `tests/test_retrieve.py` check facts about the five demo PDFs and are expected to fail if `corpus.toml` changes (documents added, removed, renamed, or reordered). With a new corpus, rewrite these tests with checks against the new documents by inspecting with `make sanity` and filling in new values based on the new corpus.
-
-*Hard-coded document list:* to check that the corpus is as expected; doc_ids, headers, counts are the demo's.
-- `test_real_manifest_loads`: doc_ids must equal `EXPECTED_DOC_IDS`, in order.
-- `test_index_counts_match_return_value`: expects exactly 5 documents.
-- `test_documents_table_has_provenance`: doc_ids must equal `EXPECTED_DOC_IDS`; every `source_url` must be on `database.ich.org`.
-- `test_no_private_use_characters`: runs once per doc in `EXPECTED_DOC_IDS`.
-- `test_line_end_compounds_survive`: runs once per doc in `EXPECTED_DOC_IDS`.
-- `test_only_the_running_header_is_repeated`: runs once per doc in `EXPECTED_DOC_IDS`; expects that doc's header from `RUNNING_HEADERS`.
-
-*Specific pages and passages:*
-- `test_document_metadata`: Q1A(R2) has 24 pages and its title on page 1.
-- `test_blank_page_is_skipped`: Q1A(R2) page 4 is blank.
-- `test_image_only_pages_are_skipped`: Q6A pages 25-35 are image-only or near-empty.
-- `test_table_row_extracts_as_one_paragraph`: a storage-conditions table row on Q1A(R2) page 9.
-- `test_symbol_font_plus_minus_is_decoded`: Symbol-font ± on Q1A(R2) page 9.
-- `test_footnote_markers_are_dropped`: footnoted sentences on Q8(R2) pages 5 and 13.
-- `test_running_header_removed_but_mentions_survive`: Q10's header, its count (18 pages), and a table-of-contents line quoting it.
-- `test_chunk_starts_at_sentence_not_mid_sentence`: the text of chunk `ich-q1a-r2:p9:c1`.
-- `test_fts_finds_known_passage`: a photostability/Q1B sentence on Q1A(R2) page 8.
-- `test_fts_matches_hyphenated_compounds_as_phrase`: needs "long-term" to appear somewhere in the corpus.
-
-*Demo PDFs used as test input:*
-- `test_encrypted_pdf_raises`: makes a locked copy of `Q10.pdf`.
-- `test_failed_ingest_keeps_previous_index`: copies `Q1A_R2.pdf` into a broken corpus.
-
-*Minimum corpus size* (only fail on a much smaller corpus):
-- `test_offset_invariant_holds_for_every_chunk`: expects over 100 chunks.
-- `test_consecutive_chunks_overlap_and_advance`: expects over 50 overlapping chunk pairs.
-
-*Retrieval (`tests/test_retrieve.py`):*
-- `test_bm25_top_hit_is_from_expected_document`: one phrase per demo guideline (plus `Q1A(R2)`), each expected to rank its own doc_id first.
-- `test_bm25_doc_ids_filter`: "quality" must rank no Q1A(R2) chunks in its unfiltered top 5, and Q1A(R2) must have at least 5 chunks containing it.
-- `test_bm25_doc_ids_filter_several`: filters to `ich-q9-r1` and `ich-q10`, and expects "quality risk" to match in them.
-- `test_bm25_hits_are_ranked`: expects at least 10 chunks matching "stability testing of new drug substances".
-- `test_bm25_hits_satisfy_offset_invariant`: expects at least one chunk matching "specification acceptance criteria impurities".
-
-All other tests (including all in `test_embed.py`) use fake inputs or check properties that hold for any corpus.
+Full list of corpus-specific tests: [ENGINEERING.md](ENGINEERING.md#tests).
 
 ### Sanity Check
 
-`make sanity` prints a readable sanity check on the index and the embeddings:
+`make sanity` prints a readable sanity check on the index, the embeddings and retrieval. To run just one part, use `make sanity-ingest` (index), `make sanity-embed` (embeddings) or `make sanity-retrieve` (retrieval); `seed=N` and `reembed=1` work with these too where they apply.
 
-**Index (`scripts/sanity_check.py`)**
-1. For each doc, pages kept vs total pages, num chunks, shortest/average/longest chunk
-2. For each document, up to 3 paragraphs that appear on 3 or more pages.
-3. Count of unreadable characters (undecoded symbol-font glyphs, U+FFFD) per doc.
-4. 5 random chunks the full text; changes with `seed`
-5. 4 fixed queries' BM25 top 3 hits, with highlighted snippets.
-
-**Embeddings (`scripts/sanity_embeddings.py`)**
-1. Configured model vs the model, vector size, and chunk settings the index was built with (from `index_meta`); number of chunks with a stored vector. Stops if the index was built with a different model.
-2. Shortest / longest vector length (1.0 expected), # of zero vectors / vectors containing NaN.
-3. Cosine similarity across all chunk pairs: min, 5th percentile, median, 95th percentile, max, AND median for pairs from the same document vs different documents.
-4. Number of chunk pairs with cosine ≥ 0.98, 10 most similar pairs with snippets.
-5. 3 random chunks and their 3 most similar chunks / scores; changes with `seed`
-6. 8 fixed queries with Dense vs BM25 top 5 side by side, indicating overlap, including snippets of top dense hit.
-7. Top 5 dense hits for 2 paraphrased queries, with and without BGE's search instruction.
-
-Checks the vectors stored in the index (the ones search uses), so run `make ingest` first after any change to extraction, chunking, or the model. Use `seed=N` to see different random chunks. Use `reembed=1` to ignore  stored vectors and re-embed every chunk (this takes ~1 min) so one can try a different model without rebuilding the index: `GROUNDWORK_EMBEDDING_MODEL=... make sanity reembed=1`.
+What each sanity script prints: [ENGINEERING.md](ENGINEERING.md#sanity-check).
 
 ## Decisions
 
+### Table of contents removal: links first, dot leaders as fallback
+
+Table of contents entries repeat section titles word-for-word, so they ranked at the top of BM25 for any query naming a section while never being citable evidence. `find_toc_paragraphs` in `ingest.py` drops a paragraph if it is mostly covered by internal PDF links (on a page with at least 3 such paragraphs) or contains a dot leader. Each signal alone misses cases the other catches, so both are used.
+
+Full reasoning: [ENGINEERING.md](ENGINEERING.md#table-of-contents-removal-links-first-dot-leaders-as-fallback).
+
 ### Embedding model: local `fastembed`
 
-Chunk embeddings for dense retrieval come from [fastembed](https://github.com/qdrant/fastembed), which runs Qdrant's quantized version of `BAAI/bge-small-en-v1.5` locally. `Embedder` interface allows swapping easily.
+Embeddings come from `BAAI/bge-base-en-v1.5`, run locally through fastembed: no API key or per-request cost, the same vectors on every run (so eval numbers are comparable), and no PyTorch dependency. The cost is a lower quality ceiling than the best hosted models, plus the first-run download (see [Ingest](#ingest)). Models can be swapped behind the `Embedder` interface, and the index records which model built it, so searching with a different one fails loudly.
 
-This is because:
-
-- **Local and offline.** No API key, no network calls, no per-request cost. Docs stay local.
-- **Reproducible.** Same vectors on every run --> comparable eval numbers.
-- **Light.** No PyTorch dependency, unlike `sentence-transformers`; ~1 min to embed on a CPU for demo corpus.
-
-Drawbacks:
-
-- **Lower quality ceiling**: best hosted models (e.g. Voyage, OpenAI) perform better. BM25 in the hybrid search covers exact terminology.
-- **Limited model list.** Only models fastembed has packaged for ONNX are available.
-- **One-time download.** First run is slow; fetches the model (~64 MB) and needs a network connection. Runs from local cache after first run.
-- **Fewer reranker choices.** fastembed packages only a few cross-encoder rerankers; a different one may need `sentence-transformers` after all.
-
-To swap in a hosted model, one must write a new `Embedder` and re-run `make ingest`. The index records the model used, planning for it to fail if asked to search with a different model. BGE's search instruction is added to queries but not to passages (not automatically done by fastembed, deliberate.)
+Full reasoning: [ENGINEERING.md](ENGINEERING.md#embedding-model-local-fastembed).
 
 ### BM25 queries: quoted terms, joining with `OR`, other decisions on cleaning
 
-FTS5 reads `MATCH` input as a query language, not plain text. `(`, `)`, `"`, `*`, `^`, `:`, `+`, `-` and the bare words `AND`, `OR`, `NOT`, `NEAR` are all operators. Passing ICH queries with these characters (which are common ex `Q1A(R2)`, `40°C ± 2°C`, `re-test`) either raises `fts5: syntax error` or changes the meaning silently (e.g. `text:foo` becomes a column filter). Quoting every term makes FTS5 read it as a literal.
+User text is never passed to FTS5 directly; each step of `build_fts_query` fixes one way raw text breaks. Characters common in ICH queries (`Q1A(R2)`, `40°C ± 2°C`, `re-test`) are FTS5 operators that cause syntax errors or silently change the query, so each term is quoted to be read literally. FTS5's default `AND` would usually return nothing for a full question, so terms are joined with `OR`. Stopwords would match every chunk, so they are dropped.
 
-FTS5 defaults to joining terms with `AND`, so a chunk would need to contain every word in a query, which is extremely unlikely and would usually result in returning nothing. Joining with `OR` searches for any one term, but chunks with multiple terms or rarer terms will still rank higher.
+Full reasoning: [ENGINEERING.md](ENGINEERING.md#bm25-queries-quoted-terms-joining-with-or-other-decisions-on-cleaning).
 
- `MATCH ''` is a syntax error, so empty queries are caught before being sent. 
- 
- Further, stopwords (via a manually created list) are used to drop common words, since FTS5 has no stopword list. This way, queries with common words (ex "the") will not return every chunk.
+### Dense retrieval over hybrid retrieval
+
+Hybrid search (BM25 + dense, merged with RRF) was the original plan, but dense beat it on the retrieval evals. BM25 missed every paraphrase query, and RRF still gave its ranking equal weight, so hybrid ranked the answer lower than dense alone (para-01: 10th vs 5th; para-02: 4th vs 1st). Dense is the default, to be re-checked after the agent-loop evals; the alternatives considered (weighted RRF, a reranker) are under [Future Steps](#future-steps--to-dos).
+
+Full reasoning: [ENGINEERING.md](ENGINEERING.md#dense-retrieval-over-hybrid-retrieval).
+
+### Passage lookup: page offsets as the coordinate system
+
+Citations and eval labels point to a position on a page (`doc_id`, `page`, `char_start`, `char_end`) rather than a chunk_id, so they stay valid when chunk size or overlap changes. 
+
+Full reasoning: [ENGINEERING.md](ENGINEERING.md#passage-lookup-page-offsets-as-the-coordinate-system).
+
+### Retrieval eval: quote labels, overlap hits, no answers in queries
+
+Gold labels are short quotes located on their page, not chunk_ids, so one label set scores every chunking configuration. Queries never contain the answer itself, so a retriever can't score a hit just by matching the answer's wording. The scoring rules are under [Retrieval eval](#retrieval-eval).
+
+Full reasoning: [ENGINEERING.md](ENGINEERING.md#retrieval-eval-quote-labels-overlap-hits-no-answers-in-queries).
 
 ### Other Tradeoffs / Limitations:
 
-- **Word order is lost.** `Q1A(R2)` becomes two independent terms, so any chunk mentioning `R2` also matches. Searching the terms as one phrase would be more precise but would miss more. The retrieval eval decides whether this matters.
-- **Can't exclude or explicitly include words**: `stability NOT storage` and `stability NOT storage` would get treated the same; to avoid syntax errors on FTS5 syntax, AND or NOT in queries are dropped. so one cannot exclude a term with "not" or include a term with "and"; chunks will stil be returned that include the term after not or don't include the term after and.
-- **Short terms add noise.** One- and two-character terms (`c`, `2`, `re`) match many chunks. BM25 gives common terms little weight, so ranking mostly copes; a minimum term length is an easy fix if the eval shows noise.
-- **No stemming.** The default tokenizer doesn't stem, so `tests` doesn't match `test`. Switching to `tokenize='porter unicode61'` is a one-line schema change plus a re-ingest.
-- **English-only stopword list.** Fine for this corpus; a non-English corpus would need its own list.
+- **Overlapping hits.** Chunks with overlap can take up multiple top-k spots even if they contain overlapping content (neighbors), for the sake of simplicity and fair eval comparison (merged, larger chunks would be more likely to overlap quotes and thus have higher recall).
+- **Spans stay on one page.** if a quote crosses a page break, that quote can't be cited or verified because get_span can only read one page
+- **Small eval set**. Retrieval evals were only 8 answerable and 2 unanswerable queries, so one case is 12.5 points of recall; only large differences between retrievers were used to make decisions.
+
+## Future Steps / To-Dos
+
+### Retrieval
+
+These were left untried in favor of building the agent loop first. Each one can be judged with `make eval-retrieval`.
+
+- **Query rewriting.** Keyword queries were easy for every retriever (rank 1–2), paraphrase queries were not: para-03 ("fast-paced testing" for the guideline's "accelerated") is found by no retriever, and the other paraphrase misses share the cause: plain-language questions, documents in regulatory terms. The agent will reword its own searches; an eval mode that rewrites each query once before searching would show how much of the gap rewriting alone closes.
+- **A reranker.** Score the top 20-30 dense candidates with a cross-encoder (ex `bge-reranker-base`), which reads query and passage together instead of comparing two separate vectors. Aimed at para-01 and para-04, which dense finds but ranks low. Cost: a second model and slower searches.
+- **Weighted RRF.** Weighting dense above BM25 in the fusion could keep BM25's exact-term matching without the cost that made hybrid lose ([why it lost](#dense-retrieval-over-hybrid-retrieval)). Worth re-testing on the agent's rewritten queries, where BM25 should do better.
+- **Chunk size and overlap sweep.** The eval already supports this, but only the defaults (1000 / 150) have been run.
+- **A bigger eval set.** More paraphrase and no-answer cases, ideally some written by someone other than me.

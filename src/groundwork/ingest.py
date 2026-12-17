@@ -1,7 +1,7 @@
 """PDF ingestion: PDF -> normalized pages -> chunks -> SQLite.
 
 Part 1: extract each page's paragraphs and normalize them, then drop running headers/footers
-(paragraphs repeated on most pages of a document). The resulting page text is the coordinate
+(paragraphs repeated on most pages of a document) and table-of-contents entries. The resulting page text is the coordinate
 space for every chunk and citation offset, so it is computed exactly once here and never
 modified afterwards.
 Part 2: split each page into overlapping chunks by choosing offsets into that text; chunk text
@@ -21,6 +21,7 @@ import tomllib
 import unicodedata
 from collections import Counter
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pymupdf
@@ -50,6 +51,20 @@ _CLOSING_PUNCTUATION = frozenset(")]}.,;:\"'’”")
 _MIN_FOOTNOTED_WORD = 3
 _TRAILING_LETTERS = re.compile(r"[^\W\d_]+$")
 _WHITESPACE = re.compile(r"\s+")
+
+# table of contents (see find_toc_paragraphs). A dot leader is 5+ dots, optionally single-spaced
+# (". . . . ."), so an ellipsis ("...") or "etc...." in body text never matches
+_DOT_LEADER = re.compile(r"\.(?: ?\.){4,}")
+_TOC_HEADINGS = frozenset({"table of contents", "contents"})
+# links that jump within the PDF: Word, Google Docs and LaTeX (hyperref) link every TOC entry to
+# its section, as GOTO or, for named destinations, NAMED
+_INTERNAL_LINKS = frozenset({pymupdf.LINK_GOTO, pymupdf.LINK_NAMED})
+# a paragraph is "linked" if internal links cover at least this share of its area: a TOC entry is
+# covered whole (ICH: 162 of 168), a cross-reference ("see Section 2") only a few words of it
+_TOC_LINK_COVERAGE = 0.5
+# ...and linked paragraphs count as TOC only on a page with at least this many of them, so a
+# body page with a stray fully-linked line ("See Annex 1") keeps it. ICH TOC pages have 9-27
+_TOC_MIN_LINKED_PARAGRAPHS = 3
 
 # "sentence end" = . ! or ? followed by whitespace - matches abbreviations like e.g., may need to revisit
 _SENTENCE_END = re.compile(r"[.!?](?=\s)")
@@ -110,6 +125,37 @@ def is_footnote_marker(text: str, superscript: bool, preceding: str) -> bool:
     return word is not None and len(word.group()) >= _MIN_FOOTNOTED_WORD
 
 
+class Paragraph(NamedTuple):
+    """One normalized text block of a page, and whether internal links cover most of it."""
+
+    text: str
+    linked: bool = False
+
+
+def is_toc_entry(paragraph: str) -> bool:
+    """True if a paragraph's text alone marks it as table of contents: a dot leader or the heading.
+
+    The text-only signal, for PDFs without links: "2.4 Design Space ........ 12", or a
+    paragraph that is exactly "Table of Contents" / "Contents". See ``find_toc_paragraphs``.
+    """
+    return bool(_DOT_LEADER.search(paragraph)) or paragraph.lower() in _TOC_HEADINGS
+
+
+def find_toc_paragraphs(paragraphs: list[Paragraph]) -> set[str]:
+    """Return the texts of one page's paragraphs that belong to a table of contents.
+
+    TOC entries repeat section titles word-for-word, so they rank high for any query that
+    names a section, but they hold nothing worth citing. Two signals, either is enough:
+
+    - links: the paragraph is ``linked`` (an entry that jumps to its section), on a page with
+      at least ``_TOC_MIN_LINKED_PARAGRAPHS`` linked paragraphs. Catches TOCs without dot
+      leaders, and the first line of an entry that wraps onto two blocks.
+    - text: ``is_toc_entry``, for PDFs saved without links.
+    """
+    use_links = sum(p.linked for p in paragraphs) >= _TOC_MIN_LINKED_PARAGRAPHS
+    return {p.text for p in paragraphs if (use_links and p.linked) or is_toc_entry(p.text)}
+
+
 def _block_text(block: dict) -> str:
     """Rebuild one text block's raw text from its spans, decoding fonts and dropping markers.
 
@@ -132,16 +178,37 @@ def _block_text(block: dict) -> str:
     return "\n".join(lines)
 
 
-def extract_page_paragraphs(page: pymupdf.Page) -> list[str]:
-    """Return the normalized, non-empty text blocks of one page, in PDF order.
+def _link_coverage(bbox: pymupdf.Rect, links: list[pymupdf.Rect]) -> float:
+    """Share of ``bbox``'s area covered by ``links`` (capped at 1: link areas can overlap)."""
+    area = bbox.get_area()
+    if area <= 0:
+        return 0.0
+    covered = sum((bbox & link).get_area() for link in links if link.intersects(bbox))
+    return min(covered / area, 1.0)
+
+
+def extract_page_blocks(page: pymupdf.Page) -> list[Paragraph]:
+    """Return the normalized, non-empty text blocks of one page, in PDF order, with link coverage.
 
     Works span by span ("dict" output) rather than on plain block text, because decoding the
     Symbol font and spotting footnote markers both need each span's font and flags.
     """
+    links = [link["from"] for link in page.get_links() if link["kind"] in _INTERNAL_LINKS]
     blocks = page.get_text("dict", flags=_TEXT_FLAGS, sort=_SORT_BLOCKS)["blocks"]
-    # block type 1 is an image
-    paragraphs = (normalize_block(_block_text(b)) for b in blocks if b["type"] == 0)
-    return [p for p in paragraphs if p]
+    paragraphs = []
+    for block in blocks:
+        if block["type"] != 0:  # type 1 is an image
+            continue
+        text = normalize_block(_block_text(block))
+        if text:
+            coverage = _link_coverage(pymupdf.Rect(block["bbox"]), links)
+            paragraphs.append(Paragraph(text, coverage >= _TOC_LINK_COVERAGE))
+    return paragraphs
+
+
+def extract_page_paragraphs(page: pymupdf.Page) -> list[str]:
+    """Return the normalized, non-empty text blocks of one page, in PDF order."""
+    return [p.text for p in extract_page_blocks(page)]
 
 
 def find_repeated_paragraphs(
@@ -165,9 +232,10 @@ def find_repeated_paragraphs(
 def extract_pages(entry: ManifestEntry, settings: Settings) -> tuple[Document, list[Page]]:
     """Parse one manifest entry's PDF into its ``Document`` record and the pages worth indexing.
 
-    Running headers/footers (see ``find_repeated_paragraphs``) are removed from every page and
-    logged. Pages left with fewer than ``settings.min_page_chars`` characters (blank pages,
-    scanned images without OCR, a page that was only a header) are then skipped and logged.
+    Running headers/footers (see ``find_repeated_paragraphs``) and table-of-contents paragraphs
+    (see ``find_toc_paragraphs``) are removed from every page and logged. Pages left with fewer
+    than ``settings.min_page_chars`` characters (blank pages, scanned images without OCR, a page
+    that was only a header or a TOC) are then skipped and logged.
     Raises ``FileNotFoundError`` if the PDF is missing, ``ValueError`` if it is encrypted;
     PyMuPDF raises on corrupt files.
     """
@@ -179,7 +247,7 @@ def extract_pages(entry: ManifestEntry, settings: Settings) -> tuple[Document, l
         if pdf.needs_pass:
             raise ValueError(f"{pdf_path.name} is encrypted; cannot extract text")
         # all pages first: a paragraph can only be judged "repeated" against the whole document
-        page_paragraphs = [extract_page_paragraphs(pdf_page) for pdf_page in pdf]
+        page_blocks = [extract_page_blocks(pdf_page) for pdf_page in pdf]
         document = Document(
             doc_id=doc_id,
             title=entry.title,
@@ -189,6 +257,7 @@ def extract_pages(entry: ManifestEntry, settings: Settings) -> tuple[Document, l
             sha256=sha256,
         )
 
+    page_paragraphs = [[p.text for p in blocks] for blocks in page_blocks]
     repeated = find_repeated_paragraphs(
         page_paragraphs,
         settings.repeated_paragraph_min_fraction,
@@ -202,9 +271,14 @@ def extract_pages(entry: ManifestEntry, settings: Settings) -> tuple[Document, l
         )
 
     pages: list[Page] = []
-    for index, paragraphs in enumerate(page_paragraphs):
+    for index, blocks in enumerate(page_blocks):
         page_number = index + 1  # PyMuPDF is 0-based; our contract is 1-based
-        text = PARAGRAPH_SEP.join(p for p in paragraphs if p not in repeated)
+        kept = [p for p in blocks if p.text not in repeated]
+        toc = find_toc_paragraphs(kept)
+        if toc:
+            n_toc = sum(1 for p in kept if p.text in toc)
+            log.info("%s p%d: removed %d table-of-contents paragraphs", doc_id, page_number, n_toc)
+        text = PARAGRAPH_SEP.join(p.text for p in kept if p.text not in toc)
         if len(text) < settings.min_page_chars:
             log.warning(
                 "%s p%d: skipped, only %d chars extracted (scanned or blank?)",

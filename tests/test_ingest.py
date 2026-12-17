@@ -33,15 +33,18 @@ from groundwork.ingest import (
     extract_page_paragraphs,
     extract_pages,
     find_repeated_paragraphs,
+    find_toc_paragraphs,
     ingest,
     is_footnote_marker,
+    is_toc_entry,
     load_manifest,
     normalize_block,
 )
+from groundwork.ingest import Paragraph
 from groundwork.models import ManifestEntry, Page, make_chunk_id
 from groundwork.symbol_font import decode_symbol_font, is_symbol_font
 
-from .conftest import CORPUS_DIR, MANIFEST
+from .conftest import CORPUS_DIR, MANIFEST, TEST_EMBEDDING_DIM
 
 EXPECTED_DOC_IDS = ["ich-q1a-r2", "ich-q6a", "ich-q8-r2", "ich-q9-r1", "ich-q10"]
 
@@ -150,6 +153,31 @@ def test_is_footnote_marker(text: str, superscript: bool, preceding: str, expect
     assert is_footnote_marker(text, superscript, preceding) is expected
 
 
+# TOC entries (dot leaders, with or without a page number) and the TOC heading are dropped;
+# ellipses, decimals and body text that merely names a section are not
+@pytest.mark.parametrize(
+    ("paragraph", "expected"),
+    [
+        # entries from the ICH TOC pages
+        ("2.4 Design Space ..............................................", True),
+        ("2.1.4. Container Closure System ............................ 2", True),
+        ("Appendix 1. Differing Approaches to Pharmaceutical Development ........ 18", True),
+        ("2.2.8. Stability Commitment .......................... ", True),
+        ("3.1 Overview . . . . . . . . . . 4", True),
+        ("TABLE OF CONTENTS", True),
+        ("Contents", True),
+        # body text
+        ("4.1 Management Review of the Pharmaceutical Quality System Management should", False),
+        ("e.g., heat, humidity, light... and so on", False),
+        ("Tests include assay, impurities, etc....", False),
+        ("See section 2.1.4.1.", False),
+        ("The contents of the container should be described.", False),
+    ],
+)
+def test_is_toc_entry(paragraph: str, expected: bool) -> None:
+    assert is_toc_entry(paragraph) is expected
+
+
 # ---------------------------------------------------------------------------
 # 2. Manifest
 # ---------------------------------------------------------------------------
@@ -216,14 +244,16 @@ def test_document_metadata(ich_settings: Settings) -> None:
     assert "STABILITY TESTING OF NEW DRUG SUBSTANCES AND PRODUCTS" in pages[0].text
 
 
-# Q1A's blank page 4 is skipped and logged; every other page is kept
+# Q1A's blank page 4 is skipped and logged; so is page 6, left empty once its TOC entries are
+# removed; every other page is kept
 def test_blank_page_is_skipped(ich_settings: Settings, caplog: pytest.LogCaptureFixture) -> None:
     # Q1A(R2) page 4 is an intentionally blank page in the original PDF
     _, pages = extract_pages(_entry("ich-q1a-r2"), ich_settings)
     numbers = [p.page for p in pages]
     assert 4 not in numbers
-    assert numbers == [n for n in range(1, 25) if n != 4]
+    assert numbers == [n for n in range(1, 25) if n not in (4, 6)]
     assert "ich-q1a-r2 p4: skipped" in caplog.text
+    assert "ich-q1a-r2 p6: skipped" in caplog.text
 
 
 # Q6A's image-only decision-tree pages (26-35) are skipped, and so is page 25: once its running
@@ -271,6 +301,93 @@ def test_footnote_markers_are_dropped(ich_settings: Settings) -> None:
     assert not re.search(r"\b(space|quality|lifecycle|design|testing)[1*]", text)
 
 
+# each document's table of contents (pages 3-4, or 5-6 in Q1A(R2)) is removed and logged; TOC
+# pages left with only a roman-numeral page number are skipped, the title page part is kept
+@pytest.mark.parametrize("doc_id", EXPECTED_DOC_IDS)
+def test_table_of_contents_is_removed(
+    ich_settings: Settings, doc_id: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="groundwork.ingest")
+    _, pages = extract_pages(_entry(doc_id), ich_settings)
+    paragraphs = [para for page in pages for para in page.text.split(PARAGRAPH_SEP)]
+    assert not [para for para in paragraphs if is_toc_entry(para)]
+    assert re.search(rf"{doc_id} p\d+: removed \d+ table-of-contents paragraphs", caplog.text)
+
+
+# Q10's "Annex 1" TOC entry wraps onto two blocks and only the second has a dot leader; the
+# link over both removes the first too, so page 4 (all TOC) is skipped
+def test_wrapped_toc_entry_is_removed(ich_settings: Settings) -> None:
+    _, pages = extract_pages(_entry("ich-q10"), ich_settings)
+    assert 4 not in [p.page for p in pages]
+
+
+# linked paragraphs are TOC only on a page with 3+ of them; dot leaders count on any page
+def test_find_toc_paragraphs() -> None:
+    toc_page = [
+        Paragraph("Contents"),
+        Paragraph("1 Introduction 2", linked=True),
+        Paragraph("2 Scope 3", linked=True),
+        Paragraph("3 A title that wraps onto", linked=True),
+        Paragraph("a second line ........ 4", linked=True),
+        Paragraph("Guideline adopted on 6 February 2003"),
+    ]
+    assert find_toc_paragraphs(toc_page) == {p.text for p in toc_page[:5]}
+    body_page = [
+        Paragraph("See Annex 1", linked=True),
+        Paragraph("2 Scope", linked=True),
+        Paragraph("Body text that is not a table of contents."),
+        Paragraph("A stray dot leader ........ 7"),
+    ]
+    assert find_toc_paragraphs(body_page) == {"A stray dot leader ........ 7"}
+
+
+def _write_pdf_with_linked_toc(path: Path) -> None:
+    """A 4-page PDF in a non-ICH layout: page 1 is a TOC with no dot leaders whose entries link
+    to pages 2-4 (the last entry wraps onto two blocks, both under its link); page 2 has a
+    cross-reference link over a few words, page 3 a short fully linked line."""
+    pdf = pymupdf.open()
+    for _ in range(4):
+        pdf.new_page()
+
+    def paragraph(index: int, y: float, text: str, link_to: int | None = None, height: float = 60) -> None:
+        rect = pymupdf.Rect(72, y, 520, y + height)
+        assert pdf[index].insert_textbox(rect, text, fontsize=11) >= 0  # < 0: text didn't fit
+        if link_to is not None:
+            pdf[index].insert_link({"kind": pymupdf.LINK_GOTO, "from": rect, "page": link_to})
+
+    paragraph(0, 72, "Contents", height=20)
+    paragraph(0, 120, "1   Introduction   2", link_to=1, height=20)
+    paragraph(0, 160, "2   Scope of This Guidance   3", link_to=2, height=20)
+    paragraph(0, 200, "3   Methods for Evaluating Stability Data Across", link_to=3, height=20)
+    paragraph(0, 220, "      Several Batches   4", link_to=3, height=20)
+    paragraph(1, 72, "1 Introduction. This guidance describes how stability data should be "
+              "generated and evaluated for new drug substances and products.")
+    paragraph(1, 160, "Cross-references: see Section 2 for the scope of this guidance and the "
+              "products it covers.")
+    pdf[1].insert_link(
+        {"kind": pymupdf.LINK_GOTO, "from": pymupdf.Rect(72, 160, 140, 174), "page": 2}
+    )
+    paragraph(2, 72, "See Annex 1", link_to=3, height=20)
+    paragraph(2, 120, "2 Scope of This Guidance. It applies to new drug substances and to the "
+              "drug products made from them.")
+    paragraph(3, 72, "3 Methods for Evaluating Stability Data Across Several Batches. Data from "
+              "at least three batches should be evaluated together.")
+    pdf.save(path)
+    pdf.close()
+
+
+# outside ICH's layout: a linked TOC with no dot leaders is removed (wrapped entry included)
+# and page 1 skipped; body text under a cross-reference or a lone linked line is kept
+def test_linked_toc_without_dot_leaders_is_removed(tmp_path: Path) -> None:
+    _write_pdf_with_linked_toc(tmp_path / "linked_toc.pdf")
+    entry = ManifestEntry(doc_id="linked-toc", file="linked_toc.pdf", title="Linked TOC")
+    _, pages = extract_pages(entry, Settings(corpus_dir=tmp_path))
+    by_number = {p.page: p.text for p in pages}
+    assert sorted(by_number) == [2, 3, 4]
+    assert "Cross-references: see Section 2" in by_number[2]
+    assert "See Annex 1" in by_number[3]
+
+
 # a paragraph on every page is found; page numbers differ on each page, so they are not
 def test_repeated_paragraph_found_but_not_page_numbers() -> None:
     pages = [[HEADER, str(n), f"body text {n}"] for n in range(1, 5)]
@@ -311,6 +428,7 @@ def test_only_the_running_header_is_repeated(ich_settings: Settings, doc_id: str
 
 
 # Q10's header is removed from every page and logged, but longer paragraphs quoting it survive
+# (here, section 4.1's heading on page 15 with the body text that follows it)
 def test_running_header_removed_but_mentions_survive(
     ich_settings: Settings, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -318,8 +436,8 @@ def test_running_header_removed_but_mentions_survive(
     _, pages = extract_pages(_entry("ich-q10"), ich_settings)
     paragraphs = [para for page in pages for para in page.text.split(PARAGRAPH_SEP)]
     assert "Pharmaceutical Quality System" not in paragraphs
-    toc_line = "4.1 Management Review of the Pharmaceutical Quality System"
-    assert any(para.startswith(toc_line) for para in paragraphs)
+    heading = "4.1 Management Review of the Pharmaceutical Quality System"
+    assert any(para.startswith(heading) for para in paragraphs)
     assert "ich-q10: removed paragraph repeated on 18/" in caplog.text
 
 
@@ -531,7 +649,7 @@ def test_index_meta_records_build_settings(db: sqlite3.Connection, ich_settings:
     meta = dict(db.execute("SELECT key, value FROM index_meta"))
     assert meta == {
         "embedding_model": ich_settings.embedding_model,
-        "dim": "384",  # bge-small-en-v1.5
+        "dim": str(TEST_EMBEDDING_DIM),
         "chunk_size": str(ich_settings.chunk_size),
         "chunk_overlap": str(ich_settings.chunk_overlap),
     }

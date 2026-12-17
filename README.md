@@ -1,9 +1,8 @@
-# ICH Agentic flow and RAG pipeline project
+# ICH Citation Agent Project
 
 ## Introduction
 
-This project is an agent loop designed to answer queries about a corpus of ICH guidelines, the international standards for drug quality and stability testing, citing its sources for responses by pointing directly back to the corpus.
-
+This project (in progress) is an agent designed to answer queries about a corpus of ICH guidelines, the international standards for drug quality and stability testing, citing its sources for responses by pointing directly back to the corpus.
 
 ## Current progress
 
